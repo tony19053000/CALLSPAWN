@@ -489,6 +489,21 @@ class ScheduledJobRepository(Repository[ScheduledJob, ScheduledJobRow]):
         )
         return [self._from_row(row) for row in result.scalars()]
 
+    async def claim(self, job_id: str, now: datetime) -> bool:
+        """Atomically move a job ``PENDING → RUNNING``: one conditional
+        ``UPDATE … WHERE id = ? AND status = 'PENDING'``. Exactly one of any
+        number of concurrent workers sees ``rowcount == 1`` and owns the job;
+        every other worker gets ``False`` and must not run it."""
+        result: CursorResult[Any] = await self.session.execute(  # type: ignore[assignment]
+            update(ScheduledJobRow)
+            .where(
+                ScheduledJobRow.id == job_id,
+                ScheduledJobRow.status == ScheduledJobStatus.PENDING.value,
+            )
+            .values(status=ScheduledJobStatus.RUNNING.value, updated_at=now)
+        )
+        return result.rowcount == 1
+
 
 class WebhookReceiptRepository(Repository[WebhookReceipt, WebhookReceiptRow]):
     """Not mission-scoped. ``event_id`` is unique: a second insert for the same

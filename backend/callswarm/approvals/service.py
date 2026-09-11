@@ -226,6 +226,37 @@ class ApprovalService:
             await self._advance_mission(mission_id)
         return expired
 
+    async def expire(self, approval_id: str, *, now: datetime | None = None) -> Approval | None:
+        """Expire one ``PENDING`` approval whose expiry has passed (the
+        scheduler's ``APPROVAL_EXPIRY`` job). Returns the expired record, or
+        ``None`` when the approval is not pending or not yet due."""
+        moment = now or utcnow()
+        async with self._database.session() as session:
+            repo = ApprovalRepository(session)
+            approval = await repo.get(approval_id)
+            if approval is None:
+                raise ApprovalNotFound(approval_id)
+            if approval.status is not ApprovalStatus.PENDING:
+                return None
+            if approval.expires_at is None or approval.expires_at > moment:
+                return None
+            expired = await repo.update(
+                approval.model_copy(update={"status": ApprovalStatus.EXPIRED})
+            )
+            await self._set_intent_state(
+                session, approval.subject_id, CallAuthorizationState.EXPIRED
+            )
+        await self._emitter.emit(
+            ActivityEvent(
+                mission_id=expired.mission_id,
+                event_type=ActivityEventType.APPROVAL_EVENT,
+                summary="A call approval expired before a decision was made.",
+                payload={"approval_id": expired.id, "call_intent_id": expired.subject_id},
+            )
+        )
+        await self._advance_mission(expired.mission_id)
+        return expired
+
     # --- helpers ------------------------------------------------------------------
     @staticmethod
     async def _set_intent_state(

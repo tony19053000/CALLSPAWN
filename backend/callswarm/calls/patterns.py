@@ -83,6 +83,7 @@ from callswarm.models import (
     EvidenceStatus,
     Mission,
     ScheduledJob,
+    ScheduledJobType,
     hash_phone,
     utcnow,
 )
@@ -105,7 +106,7 @@ COUNTER_OFFER_VALUES = ["improved", "unchanged", "refused", UNKNOWN_VALUE]
 CLARIFICATION_FIELD = "clarification_status"
 CLARIFICATION_VALUES = ["clarified", "still_unclear", UNKNOWN_VALUE]
 ESCALATION_CONTACTS_ATTRIBUTE = "escalation_contacts"
-FOLLOW_UP_JOB_TYPE = "call_follow_up"
+FOLLOW_UP_JOB_TYPE = ScheduledJobType.FOLLOW_UP_CALL.value
 NON_ATTRIBUTE_PREDICATES = frozenset({"call_summary", "call_evidence"})
 SUPPORTED_STATUSES = frozenset(
     {
@@ -678,8 +679,16 @@ class PatternRunner:
         self._settings = settings
 
     async def run(
-        self, intent: CallIntent, options: PatternOptions | None = None
+        self,
+        intent: CallIntent,
+        options: PatternOptions | None = None,
+        *,
+        advance_mission: bool = True,
     ) -> PatternOutcome:
+        """Run one pattern round. With ``advance_mission`` (the default) a
+        dialed round moves the mission to ``CALL_RESULT_RECEIVED``; the
+        Orchestrator passes ``False`` when it runs several approved intents in
+        one round and calls ``CallService.mark_results_received`` once."""
         # Always work from the persisted row: progress from earlier rounds
         # lives there, and the caller's copy may be stale.
         intent = await self.update_intent(intent, updated_at=utcnow())
@@ -695,7 +704,7 @@ class PatternRunner:
             },
         )
         outcome = await handler.run(self, intent, opts)
-        if outcome.dialed and outcome.status != "pending":
+        if advance_mission and outcome.dialed and outcome.status != "pending":
             # One transition per pattern round, however many calls it placed.
             await self.service.mark_results_received(
                 intent.mission_id, f"pattern {outcome.pattern.value} {outcome.status}"

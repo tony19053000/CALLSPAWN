@@ -1,18 +1,18 @@
 # STATUS — CallSwarm
 
-_Last updated: 2026-09-12 (Phase 5a complete)_
+_Last updated: 2026-09-12 (Phase 5b complete; audit corrections in progress)_
 
 ## Overall completion
 
-**66%** — Phases 0–4 and 5a complete (23 of 36 active tickets, all reviewer-PASSed). Foundation, dynamic swarm, research, complete call layer, and now the Reality Graph evidence engine, the replanning engine, and incremental constraint revision.
+**72%** — Phases 0–5 complete (26 of 36 active tickets, all reviewer-PASSed). Foundation, dynamic swarm, research, complete call layer, Reality Graph, replanning, constraint revision, and now the global optimizer, the Critic, the persisted scheduler and the Mission Orchestrator loop that drives a mission end to end.
 
 ## Current phase
 
-Phase 5a complete → Phase 5b (optimizer, critic, scheduler).
+Phase 5b complete → audit corrections C-2…C-8 (see 2026-09-12 audit entry) → Phase 6 (frontend).
 
 ## Current ticket
 
-`CS-043 — Global optimizer` (PENDING).
+Audit correction C-2 — evidence supersession for same-recipient re-quotes.
 
 ## Completed
 
@@ -32,6 +32,8 @@ Phase 5a complete → Phase 5b (optimizer, critic, scheduler).
 
 - **Phase 4b (CS-032, CS-035, CS-036) — reviewer PASS 2026-09-11 (Opus, per escalation rule)** after one FAIL (concurrent `finalize_run` duplicated claims). `calls/calle.py` `CalleProvider` against the Developer API with base URL re-confirmed from three live sources, explicit `recipients[]`, deterministic `Idempotency-Key`, no phone in `task` prose, exact enum mapping, `structured_result: null` as unresolved, paginated events, `AmbiguousCreate` → byte-identical replay never a fresh POST, `wait_for_terminal` with backoff; `calls/patterns.py` nine handlers all dialing only via `execute_call`; `api/webhooks.py` constant-time path token, receipt-before-side-effect, duplicate no-op, correlation check, authoritative re-read before any claim write; `CallRunRepository.promote_to_terminal` conditional UPDATE making finalization atomic; settings validator refusing a webhook URL that does not carry the secret. 447 tests.
 
+- **Phase 5b (CS-043, CS-044, CS-045 + Orchestrator loop) — reviewer PASS 2026-09-12 (Opus, phase boundary), no blocking findings.** `optimizer/engine.py` assembles complete plans per surviving strategy (component keys from strategy dependencies and spec, never a domain list), beam-pruned by hard-constraint feasibility; prices from evidence only with `includes_<x>` / `requires_<x>` / `<x>_fee` semantics so a costlier inclusive option can win; `savings_vs` is `None` unless both sides are sourced; the one model call is qualitative and any number or unknown claim id is rejected. `agents/critic.py` runs thirteen code checks plus one bounded model call with id validation; FAIL on medium/high routes to `REPLAN_DECISION_RUNNING`, `ORCHESTRATOR_MAX_REVIEW_FAILURES` blocks. `scheduler/service.py` persisted jobs, conditional-UPDATE claim, every gate re-run at fire time, dial only through `CallService.execute_call`, cancel never claims a placed call was recalled. `orchestrator/loop.py` `advance` / `run_until_blocked` / `plan_view` and `POST .../advance`, `.../run`, `GET .../plan`. 571 tests.
+
 - **Phase 5a (CS-040, CS-041, CS-042) — reviewer PASS 2026-09-12, no findings.** `evidence/engine.py` is the single claim write path (research, calls, patterns and the agent write tool all route through it); pure `reconcile_group` with MULTI_SOURCE requiring independent sources, conflicts cross-linked and never averaged, `PHONE_ALLOWED_STATUSES` enforced in code, stale/reject keep rows, `derive` carries `simulated_lineage`; `GET .../evidence` + `/trace`. `orchestrator/replan.py` closed-enum actions validated in code, `AgentFactory.add_specialist` with the cap counted against live agents, over-budget `CALL_ROUND` rewritten, loop guard, every decision persisted. `orchestrator/revision.py` + `POST .../constraints` typed body, artifact dependency graph, selective staleness, evidence preserved byte-for-byte. 514 tests.
 
 ## In progress
@@ -40,7 +42,7 @@ Nothing.
 
 ## Pending
 
-13 active tickets: CS-043 … CS-064 (excluding CS-046, deferred).
+10 active tickets: CS-050 … CS-064 (excluding CS-046, deferred), preceded by audit corrections C-2…C-8.
 
 ## Blockers
 
@@ -71,10 +73,10 @@ Nothing.
 
 | Suite | State |
 | --- | --- |
-| Unit + integration (backend) | 514 passed — `backend/.venv/bin/python -m pytest` |
+| Unit + integration (backend) | 571 passed — `backend/.venv/bin/python -m pytest` |
 | End-to-end | not created (CS-060) |
 | Lint (ruff) | All checks passed |
-| Typecheck (mypy, strict) | Success: no issues found in 102 source files |
+| Typecheck (mypy, strict) | Success: no issues found in 112 source files |
 | Build (frontend) | not created (CS-050) |
 
 Test suite blocks all socket connects via `tests/conftest.py`; runs with `CALL_PROVIDER=fake`, `CALLE_LIVE_CALLS_ENABLED=false`.
@@ -85,7 +87,7 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 
 ## Latest git commit
 
-`6ceb28b docs: establish CallSwarm Phase 0 foundation` — pushed to `origin/main`.
+`e994269 feat(backend): add Phase 5a evidence engine, replanning and constraint revision` — Phase 5b commit follows this update.
 
 ## Context state log
 
@@ -189,3 +191,26 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 **Must not be changed accidentally.** `EvidenceEngine` as the only claim writer; `PHONE_ALLOWED_STATUSES`; `simulated_lineage` propagation in `derive`; the revision rule that claims, call runs and research artifacts are never touched.
 
 **Next.** Phase 5b — CS-043 optimizer, CS-044 critic, CS-045 scheduler.
+
+### 2026-09-12 — Phase 5b: optimizer, critic, scheduler, orchestrator loop
+
+**Built.** The last framework components and the loop that ties intake → strategies → swarm → research → gaps → call selection → authorization → patterns → evidence → replan → optimizer → critic → options. One `POST /run` drives a mission until the user is needed.
+
+**Decisions.** Option names are fixed axes (Lowest Cost, Best Overall, Simplest) chosen by code from distinct component sets; the model never ranks options. A `CONFLICTED` cost group prices at the higher value and records the uncertainty. Unpriced components make `total_cost` `None` — never a guess. The loop reads the origin state of every `REPLAN_DECISION_RUNNING` entry from the transition audit table to pick the trigger. A step failure of an expected class blocks the mission with the reason; anything else blocks and re-raises as a defect.
+
+**Review.** Opus, phase boundary, PASS. Five low findings recorded for the correction batch: `scheduler/service.py:400` reads `provider.is_simulated` (read-only, but the one `provider.` reference); `loop.py:271` request `max_steps` not clamped to `ORCHESTRATOR_MAX_STEPS`; `loop.py:246` `expire_stale()` is mission-global; `scheduler/service.py:429` an `after_call` error marks a placed call's job FAILED; pre-existing `approvals/service.py::_advance_mission` moves to `CALL_AUTHORIZED` if any historical approval is APPROVED (no dial occurs; loop checks the latest approval per intent).
+
+### 2026-09-12 — Product-direction audit
+
+**Verdict.** ON TRACK; product-direction alignment 84%. Backend is the described product: strategy-first, generated swarm, deterministic scoring/gates/optimizer/critic, provenance, real replan loop. No drift into chatbot, CALL-E wrapper, fixed pipeline, or static demo.
+
+**Corrections required before Phase 6** (bounded additions, no redesign):
+- C-2 Evidence supersession: a later PHONE claim for the same entity×predicate from the same recipient (negotiation / follow-up) marks the prior claim STALE (superseded), not CONFLICTED; different sources still conflict. Today a successful negotiation prices *higher*.
+- C-3 Optimizer honours `MissionSpec.locked_components`.
+- C-4 Close dead ends: `WAITING_FOR_CALL` agents woken after a call result; agent-created intents (`calls.request_intent`) scored by `CallStrategy`; `AgentRequest` rows surfaced to the replan engine.
+- C-5 Suppression write path (opt-out from call results + operator endpoint) and code-owned AI disclosure in every CALL-E task text.
+- C-6 Read endpoints for the UI (agents, strategies, calls, gaps, decisions) and plan acceptance → `COMPLETE`.
+- C-7 Free-text mission message → validated `ConstraintChange` (user confirms) so the center panel can steer a running mission.
+- C-8 Tests for each of the above.
+
+**Must not be changed accidentally (Phase 5b).** `effective_total` pricing from claims only; `select_options` distinct-signature rule; `Critic._verdict` severity rule; scheduler conditional claim; the loop's `USER_NEEDED_STATES` set.

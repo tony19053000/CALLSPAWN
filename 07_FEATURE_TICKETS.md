@@ -291,7 +291,7 @@ Claims inherit `FIXTURE` or `SIMULATED` from their producing provider, and that 
 **Tests** The inclusive-venue case; constraint enforcement; savings provenance.
 **Safety** No fabricated savings.
 **Demo** The final options screen.
-**Status** PENDING
+**Status** DONE
 
 ### CS-044 — Critic agent
 **Purpose** Challenge the plan before the user sees it.
@@ -302,7 +302,7 @@ Claims inherit `FIXTURE` or `SIMULATED` from their producing provider, and that 
 **Tests** Seeded-flaw detection for each check class; no-false-fail on a clean plan.
 **Safety** Last line against overclaiming.
 **Demo** The self-review beat.
-**Status** PENDING
+**Status** DONE
 
 ### CS-045 — Persisted scheduler
 **Purpose** Reliable follow-ups.
@@ -314,7 +314,7 @@ Canceling a mission cancels its unfired jobs; an already-executed call cannot be
 **Tests** Restart survival; cancellation; each gate at fire time.
 **Safety** Time-shifted calls get the same gates as immediate ones.
 **Demo** The follow-up beat.
-**Status** PENDING
+**Status** DONE
 
 ### CS-046 — Final execution (DEFERRED, not in V1)
 **Purpose** Bound what "executing" a plan would mean, before any code can do it.

@@ -242,6 +242,15 @@ class ActivityEventType(StrEnum):
     SYSTEM = "SYSTEM"
 
 
+class ScheduledJobType(StrEnum):
+    """Persisted job kinds the scheduler (CS-045) can fire."""
+
+    FOLLOW_UP_CALL = "FOLLOW_UP_CALL"
+    RETRY_CALL = "RETRY_CALL"
+    DEADLINE_CHECK = "DEADLINE_CHECK"
+    APPROVAL_EXPIRY = "APPROVAL_EXPIRY"
+
+
 class ScheduledJobStatus(StrEnum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"

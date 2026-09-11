@@ -15,6 +15,8 @@ counts. The compact per-candidate table is a structured artifact for the UI.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from pydantic import Field
 
 from callswarm.evidence.normalize import canonical_value, normalize_key
@@ -24,6 +26,7 @@ from callswarm.models import (
     DomainModel,
     EvidenceClaim,
     EvidenceStatus,
+    GapStatus,
     Importance,
     InformationGap,
     MissionSpec,
@@ -220,6 +223,7 @@ def identify_gaps(
                     current_confidence=confidence,
                     possible_resolution_methods=list(attribute.resolution_methods),
                     entity_id=candidate.id,
+                    attribute_key=normalize_key(attribute.key),
                 )
             )
         rows.append(
@@ -232,3 +236,30 @@ def identify_gaps(
         table=KnowledgeTable(attribute_keys=keys, rows=rows, totals=totals),
         conflicted_claims=list(conflicted.values()),
     )
+
+
+def diff_gaps(
+    existing: Sequence[InformationGap], fresh: Sequence[InformationGap]
+) -> tuple[list[InformationGap], list[InformationGap]]:
+    """Reconcile persisted gaps with a freshly computed report.
+
+    Returns ``(resolved, new)``: existing ``OPEN`` attribute gaps (those the
+    gap engine raised, i.e. with an ``attribute_key``) whose candidate x
+    attribute no longer appears in ``fresh`` are returned as ``RESOLVED``
+    copies; fresh gaps for a candidate x attribute not yet recorded in any
+    status are returned as new. Gaps raised elsewhere (no ``attribute_key``)
+    are never auto-resolved.
+    """
+
+    def key(gap: InformationGap) -> tuple[str | None, str | None]:
+        return gap.entity_id, gap.attribute_key
+
+    fresh_keys = {key(g) for g in fresh if g.attribute_key}
+    known_keys = {key(g) for g in existing if g.attribute_key}
+    resolved = [
+        g.model_copy(update={"status": GapStatus.RESOLVED})
+        for g in existing
+        if g.status is GapStatus.OPEN and g.attribute_key and key(g) not in fresh_keys
+    ]
+    new = [g for g in fresh if g.attribute_key and key(g) not in known_keys]
+    return resolved, new

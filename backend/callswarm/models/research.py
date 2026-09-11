@@ -120,5 +120,13 @@ class InformationGap(IdentifiedModel):
     current_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     possible_resolution_methods: list[str] = Field(default_factory=list)
     entity_id: str | None = None
+    attribute_key: str | None = Field(
+        default=None,
+        description=(
+            "The decision attribute this gap is about when the gap engine raised it; the "
+            "Orchestrator resolves such a gap once evidence makes the attribute KNOWN. "
+            "None for gaps raised elsewhere (e.g. a missing phone number)."
+        ),
+    )
     status: GapStatus = GapStatus.OPEN
     created_at: datetime = Field(default_factory=utcnow)

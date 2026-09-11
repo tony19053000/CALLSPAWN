@@ -1,4 +1,5 @@
-"""Mission intake endpoints (CS-010) and constraint revision (CS-042)."""
+"""Mission endpoints: intake (CS-010), constraint revision (CS-042), cancellation
+(CS-045) and the Orchestrator loop (advance / run / plan)."""
 
 from __future__ import annotations
 
@@ -7,7 +8,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from callswarm.api.deps import get_database_dep, get_intake_dep, get_revision_service_dep
+from callswarm.api.deps import (
+    get_database_dep,
+    get_intake_dep,
+    get_orchestrator_dep,
+    get_revision_service_dep,
+    get_scheduler_dep,
+)
 from callswarm.llm import AgentOutputInvalid, LLMError
 from callswarm.models import AuthorityPolicy, ConstraintChange
 from callswarm.orchestrator.intake import (
@@ -16,12 +23,19 @@ from callswarm.orchestrator.intake import (
     MissionView,
     UnknownQuestionError,
 )
+from callswarm.orchestrator.loop import (
+    MissionOrchestrator,
+    OrchestratorNotReadyError,
+    PlanView,
+    RunResult,
+)
 from callswarm.orchestrator.revision import (
     RevisionNotAllowedError,
     RevisionResult,
     RevisionService,
 )
 from callswarm.persistence import Database, MissionRepository
+from callswarm.scheduler import CancelResult, Scheduler
 
 router = APIRouter(prefix="/api/missions", tags=["missions"])
 
@@ -125,3 +139,74 @@ async def revise_constraints(
         return await revision.apply(mission, ConstraintChange.model_validate(body.model_dump()))
     except RevisionNotAllowedError as exc:
         raise HTTPException(status_code=409, detail=exc.detail) from exc
+
+
+@router.post("/{mission_id}/cancel", response_model=CancelResult)
+async def cancel_mission(
+    mission_id: str, scheduler: Annotated[Scheduler, Depends(get_scheduler_dep)]
+) -> CancelResult:
+    """Cancel a mission: unfired jobs and unexecuted intents are canceled; a
+    call already placed cannot be recalled and is reported as such."""
+    try:
+        return await scheduler.cancel_mission(mission_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="mission not found") from exc
+
+
+class AdvanceResponse(BaseModel):
+    mission_id: str
+    status: str
+
+
+@router.post("/{mission_id}/advance", response_model=AdvanceResponse)
+async def advance_mission(
+    mission_id: str,
+    orchestrator: Annotated[MissionOrchestrator, Depends(get_orchestrator_dep)],
+) -> AdvanceResponse:
+    """Perform exactly one state-advancing unit of the mission loop."""
+    try:
+        status = await orchestrator.advance(mission_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="mission not found") from exc
+    except OrchestratorNotReadyError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"mission is {exc.status.value}; intake has not finished"
+        ) from exc
+    return AdvanceResponse(mission_id=mission_id, status=status.value)
+
+
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_steps: int | None = Field(default=None, ge=1, le=500)
+
+
+@router.post("/{mission_id}/run", response_model=RunResult)
+async def run_mission(
+    mission_id: str,
+    orchestrator: Annotated[MissionOrchestrator, Depends(get_orchestrator_dep)],
+    body: RunRequest | None = None,
+) -> RunResult:
+    """Advance until the user is needed, the mission ends, or the step bound
+    (``ORCHESTRATOR_MAX_STEPS``, or a smaller ``max_steps``) is reached."""
+    requested = body.max_steps if body is not None else None
+    try:
+        return await orchestrator.run_until_blocked(mission_id, requested)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="mission not found") from exc
+    except OrchestratorNotReadyError as exc:
+        raise HTTPException(
+            status_code=409, detail=f"mission is {exc.status.value}; intake has not finished"
+        ) from exc
+
+
+@router.get("/{mission_id}/plan", response_model=PlanView)
+async def get_plan(
+    mission_id: str,
+    orchestrator: Annotated[MissionOrchestrator, Depends(get_orchestrator_dep)],
+) -> PlanView:
+    """Current plan options (non-stale) and the latest critic verdict."""
+    try:
+        return await orchestrator.plan_view(mission_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="mission not found") from exc

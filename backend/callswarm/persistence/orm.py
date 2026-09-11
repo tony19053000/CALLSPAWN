@@ -205,6 +205,7 @@ class InformationGapRow(Base):
     current_confidence: Mapped[float] = mapped_column(Float, nullable=False)
     possible_resolution_methods: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
     entity_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attribute_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
 

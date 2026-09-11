@@ -7,6 +7,8 @@ credentials exist. Nothing network-bound happens at import time.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,7 +18,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from callswarm import __version__
 from callswarm.api import approvals, events, evidence, health, missions, webhooks
+from callswarm.api.deps import build_call_service, build_orchestrator
 from callswarm.api.sanitizer_middleware import SanitizingJSONMiddleware
+from callswarm.approvals import ApprovalService
 from callswarm.calls.gates import CallGate
 from callswarm.calls.service import select_call_provider
 from callswarm.config.settings import Settings, get_settings
@@ -27,6 +31,7 @@ from callswarm.orchestrator.state_machine import MissionStateMachine
 from callswarm.persistence import Database
 from callswarm.research.service import ResearchService, select_research_provider
 from callswarm.sanitize import Sanitizer
+from callswarm.scheduler import Scheduler, SchedulerWorker
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +93,34 @@ def create_app(
             selection.provider.name,
             database.kind,
         )
+        # Persisted scheduler (CS-045): the worker ticks in the background and
+        # hands a fired call back to the mission loop.
+        scheduler = Scheduler(database, app.state.emitter, app.state.state_machine)
+
+        async def resume_mission(mission_id: str) -> None:
+            await build_orchestrator(app.state).run_until_blocked(mission_id)
+
+        worker = SchedulerWorker(
+            scheduler,
+            build_call_service(app.state),
+            ApprovalService(database, app.state.emitter, resolved, app.state.state_machine),
+            app.state.call_gate,
+            database,
+            app.state.emitter,
+            resolved,
+            app.state.state_machine,
+            after_call=resume_mission,
+        )
+        stop = asyncio.Event()
+        app.state.scheduler_worker = worker
+        worker_task = asyncio.create_task(worker.run_forever(stop), name="scheduler-worker")
         try:
             yield
         finally:
+            stop.set()
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
             closer = getattr(app.state.call_provider, "aclose", None)
             if closer is not None:
                 await closer()

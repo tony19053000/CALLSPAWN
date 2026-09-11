@@ -144,6 +144,18 @@ class Settings(BaseSettings):
     # forces PROCEED_TO_OPTIMIZATION.
     replan_max_per_mission: int = Field(default=12, ge=1)
     replan_max_consecutive_same: int = Field(default=3, ge=1)
+    # Optimizer search bound: the most complete plans assembled per strategy
+    # before beam pruning by hard-constraint feasibility keeps only the best.
+    optimizer_max_combinations: int = Field(default=5000, ge=1)
+    # Mission loop bounds: steps one ``run`` request may take, and how many
+    # critic FAILs a mission may accumulate before it is BLOCKED with the
+    # unresolved findings stated plainly.
+    orchestrator_max_steps: int = Field(default=60, ge=1)
+    orchestrator_max_review_failures: int = Field(default=3, ge=1)
+
+    # --- Scheduler ----------------------------------------------------------
+    # Seconds between scheduler ticks in the lifespan background worker.
+    scheduler_tick_seconds: float = Field(default=30.0, gt=0.0, le=3600.0)
 
     # --- Persistence ---------------------------------------------------------
     database_url: SecretStr = SecretStr("sqlite+aiosqlite:///./callswarm.db")

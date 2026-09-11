@@ -91,3 +91,19 @@ class PlanOption(IdentifiedModel):
     @property
     def contains_simulated_or_fixture(self) -> bool:
         return any(st in (SourceType.FIXTURE, SourceType.SIMULATED) for st in self.source_types)
+
+    @property
+    def fully_sourced(self) -> bool:
+        """Every priced component cites at least one evidence claim."""
+        return all(c.claim_ids for c in self.components if c.cost is not None)
+
+    def savings_vs(self, other: PlanOption) -> float | None:
+        """How much cheaper this option is than ``other`` — only when both
+        totals are priced and every priced component of both traces to
+        evidence. Otherwise ``None``: a saving is never claimed from an
+        unpriced or unsourced figure."""
+        if self.total_cost is None or other.total_cost is None:
+            return None
+        if not (self.fully_sourced and other.fully_sourced):
+            return None
+        return round(other.total_cost - self.total_cost, 2)
