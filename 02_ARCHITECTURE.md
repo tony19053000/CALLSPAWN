@@ -108,7 +108,12 @@ SuppressionEntry         do-not-contact record; mission-independent and never ca
 
 EvidenceClaim
 - subject, predicate, value, source_type, source_reference
-- timestamp, freshness, evidence_status, conflicts
+- timestamp, freshness, evidence_status, conflicts, superseded_by
+
+  superseded_by  set when the same recipient restated this fact on a later negotiation or
+  follow-up call: the older claim becomes STALE and points at the newer one. Only a
+  PHONE/SIMULATED claim can be superseded; a different source with a different value is
+  a CONFLICT, never a supersession.
 
   source_type  WEB | PHONE | USER | DERIVED | FIXTURE | SIMULATED
   FIXTURE marks data from FixtureResearchProvider; SIMULATED marks any result produced by

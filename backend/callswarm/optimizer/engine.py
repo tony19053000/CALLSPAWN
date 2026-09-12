@@ -16,6 +16,11 @@ Everything that decides is code:
   ``requires_<x>=yes`` and ``<x>_fee`` add one;
 * ``check_hard_constraints`` re-evaluates every hard constraint over the
   assembled plan with the research layer's evaluator semantics;
+* a component the user locked (``MissionSpec.locked_components``) keeps the
+  candidate that filled it in the most recent plan option — ``resolve_locks``
+  finds that assignment and ``assemble`` admits no other filler for the key.
+  A lock with no prior assignment is reported on every option, never
+  silently dropped;
 * ``soft_scores`` is a weighted sum of preference satisfaction with weights
   from ``priority_weights``;
 * ``select_options`` picks two or three options on distinct axes.
@@ -30,7 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -368,6 +373,8 @@ class AssembledPlan:
     assignments: dict[str, CandidateEntity] = field(default_factory=dict)
     # Strategy dependencies no researched candidate covers; surfaced as uncertainties.
     uncovered: list[str] = field(default_factory=list)
+    # Component keys held to the user's locked assignment.
+    locked: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def signature(self) -> tuple[tuple[str, str], ...]:
@@ -406,7 +413,12 @@ def _provenance(
 
 
 def _component(
-    name: str, candidate: CandidateEntity | None, figure: Figure, notes: str = ""
+    name: str,
+    candidate: CandidateEntity | None,
+    figure: Figure,
+    notes: str = "",
+    *,
+    locked: bool = False,
 ) -> PlanComponent:
     return PlanComponent(
         name=name,
@@ -414,6 +426,7 @@ def _component(
         cost=figure.value,
         source_types=_provenance(candidate, figure.source_types),
         claim_ids=list(figure.claim_ids),
+        locked=locked,
         notes=notes,
     )
 
@@ -441,9 +454,11 @@ def effective_total(
         for needed, claim in _flag_claims(candidate, claims, REQUIRES_PREFIX).items():
             required.setdefault(needed, (candidate, claim))
 
-    def add_priced(name: str, candidate: CandidateEntity, notes: str = "") -> None:
+    def add_priced(
+        name: str, candidate: CandidateEntity, notes: str = "", *, locked: bool = False
+    ) -> None:
         figure = cost_figure(candidate, claims, preferred_keys=preferred)
-        components.append(_component(name, candidate, figure, notes))
+        components.append(_component(name, candidate, figure, notes, locked=locked))
         if figure.uncertainty:
             uncertainties.append(figure.uncertainty)
         if figure.priced:
@@ -472,8 +487,11 @@ def effective_total(
 
     for key, candidate in plan.assignments.items():
         name = key.replace("_", " ")
+        locked = normalize_key(key) in plan.locked
         matched = [k for k in included_by if _key_tokens(k) and _key_tokens(k) <= _key_tokens(key)]
-        if matched:
+        # A locked component is the user's choice; another candidate's
+        # inclusion does not displace it.
+        if matched and not locked:
             provider, claim = included_by[matched[0]]
             components.append(
                 PlanComponent(
@@ -487,7 +505,7 @@ def effective_total(
             )
             lines.append(f"{name} = 0 (included by {provider.display_name}) [{claim.id}]")
             continue
-        add_priced(name, candidate)
+        add_priced(name, candidate, "kept: locked by the user" if locked else "", locked=locked)
 
     covered = {normalize_key(k) for k in plan.assignments} | {normalize_key(k) for k in included_by}
     for needed, (requirer, claim) in required.items():
@@ -650,6 +668,53 @@ def _budget_limit(constraints: Sequence[HardConstraint]) -> float | None:
     return min(limits) if limits else None
 
 
+# --- locks ------------------------------------------------------------------------------
+
+
+class LockResolution(DomainModel):
+    """Locked component keys resolved against what the user last saw."""
+
+    assignments: dict[str, str] = Field(
+        default_factory=dict, description="normalized component key → entity id"
+    )
+    unresolved: list[str] = Field(
+        default_factory=list, description="locked keys no prior option assigned"
+    )
+
+    @property
+    def uncertainties(self) -> list[str]:
+        return [
+            f"locked component {key} has no prior assignment; lock not applied"
+            for key in self.unresolved
+        ]
+
+
+def resolve_locks(locked_components: Iterable[str], prior: Sequence[PlanOption]) -> LockResolution:
+    """For each locked key, the entity that fills that component in the most
+    recent prior option — stale or not, because a lock means "what the user
+    saw". Keys no option assigned are reported, not guessed."""
+    ordered = sorted(prior, key=lambda o: (o.created_at, o.id), reverse=True)
+    resolution = LockResolution()
+    for raw in locked_components:
+        key = normalize_key(raw)
+        if not key or key in resolution.assignments or key in resolution.unresolved:
+            continue
+        entity_id = next(
+            (
+                c.entity_id
+                for option in ordered
+                for c in option.components
+                if c.entity_id and normalize_key(c.name) == key
+            ),
+            None,
+        )
+        if entity_id is None:
+            resolution.unresolved.append(key)
+        else:
+            resolution.assignments[key] = entity_id
+    return resolution
+
+
 # --- assembly ---------------------------------------------------------------------------
 
 
@@ -660,12 +725,21 @@ def assemble(
     claims: Sequence[EvidenceClaim],
     *,
     max_combinations: int,
+    locked_assignments: Mapping[str, str] | None = None,
 ) -> list[AssembledPlan]:
     """Enumerate complete assignments per surviving strategy, bounded and
     beam-pruned: a partial plan is dropped as soon as a chosen candidate
     fails a hard constraint or the priced partial total exceeds the tightest
-    budget bound; the beam keeps the cheapest ``max_combinations``."""
+    budget bound; the beam keeps the cheapest ``max_combinations``.
+
+    ``locked_assignments`` maps a normalized component key to the entity id
+    that must fill it (see :func:`resolve_locks`). For such a key the only
+    admitted filler is that candidate; the hard-constraint check still runs
+    over it, so a locked choice the constraints reject yields no plan rather
+    than a substituted one."""
     eligible = [c for c in candidates if c.passed_hard_constraints is not False]
+    locks = {normalize_key(k): v for k, v in (locked_assignments or {}).items()}
+    by_id = {c.id: c for c in candidates}
     budget = _budget_limit(spec.hard_constraints)
     preferred = [c.key for c in spec.hard_constraints if is_cost_key(c.key)] + [
         k for k in spec.priority_weights if is_cost_key(k)
@@ -681,9 +755,16 @@ def assemble(
             for d in strategy.expected_dependencies
             if normalize_key(d) and not any(matches_kind(normalize_key(d), c) for c in eligible)
         ]
-        beam: list[AssembledPlan] = [AssembledPlan(strategy=strategy, uncovered=uncovered)]
+        applied = frozenset(k for k in keys if normalize_key(k) in locks)
+        beam: list[AssembledPlan] = [
+            AssembledPlan(strategy=strategy, uncovered=uncovered, locked=applied)
+        ]
         for key in keys:
-            fillers = [c for c in eligible if matches_kind(key, c)]
+            if normalize_key(key) in locks:
+                held = by_id.get(locks[normalize_key(key)])
+                fillers = [] if held is None else [held]
+            else:
+                fillers = [c for c in eligible if matches_kind(key, c)]
             if not fillers:
                 continue
             extended: list[tuple[tuple[int, float], AssembledPlan]] = []
@@ -695,6 +776,7 @@ def assemble(
                         strategy=strategy,
                         assignments={**partial.assignments, key: filler},
                         uncovered=uncovered,
+                        locked=applied,
                     )
                     check = check_hard_constraints(
                         spec.hard_constraints, grown.candidates, claims, None
@@ -966,15 +1048,28 @@ class Optimizer:
         spec = mission.spec
         if spec is None:
             raise ValueError("mission has no spec; nothing to optimize against")
+        async with self._database.session() as session:
+            prior = await PlanOptionRepository(session).list_by_mission(mission.id)
+        locks = resolve_locks(spec.locked_components, prior)
         plans = assemble(
             spec,
             strategies,
             candidates,
             claims,
             max_combinations=self._settings.optimizer_max_combinations,
+            locked_assignments=locks.assignments,
         )
         evaluated = evaluate(spec, plans, candidates, claims)
         options = select_options(mission.id, evaluated, spec)
+        for option in options:
+            option.uncertainties = [*option.uncertainties, *locks.uncertainties]
+        if locks.unresolved:
+            await self._emit(
+                mission.id,
+                f"{len(locks.unresolved)} locked component(s) have no prior assignment; the "
+                "lock was not applied and every option says so.",
+                unresolved_locks=list(locks.unresolved),
+            )
         infeasible = sum(1 for p in evaluated if not p.check.passed)
         await self._emit(
             mission.id,
@@ -984,6 +1079,7 @@ class Optimizer:
             assembled=len(plans),
             infeasible=infeasible,
             selected=len(options),
+            locked_components=sorted(locks.assignments),
         )
         if options:
             options = await self._assess(mission.id, options, claims)

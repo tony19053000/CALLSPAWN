@@ -444,6 +444,62 @@ async def test_expire_stale_marks_expired_and_decide_refuses(
     assert stored_intent.authorization_state is CallAuthorizationState.EXPIRED
 
 
+async def test_expire_stale_scoped_to_one_mission_leaves_the_other_alone(
+    approval_service: ApprovalService, database: Database, call_mission: Mission
+) -> None:
+    async with database.session() as session:
+        other = await MissionRepository(session).add(
+            Mission(
+                user_goal="other goal",
+                status=MissionStatus.CALL_AUTHORIZED,
+                authority_policy=AuthorityPolicy(calls_allowed=True, max_call_count=3),
+                call_budget=CallBudget(max_calls=3),
+            )
+        )
+    long_ago = utcnow() - timedelta(hours=5)
+    intent_a = await persist_intent(database, make_intent(call_mission.id))
+    intent_b = await persist_intent(database, make_intent(other.id))
+    approval_a = await approval_service.request(intent_a, now=long_ago)
+    approval_b = await approval_service.request(intent_b, now=long_ago)
+    expired = await approval_service.expire_stale(mission_id=call_mission.id)
+    assert [a.id for a in expired] == [approval_a.id]
+    async with database.session() as session:
+        stored_b = await ApprovalRepository(session).get(approval_b.id)
+        stored_intent_b = await CallIntentRepository(session).get(intent_b.id)
+    assert stored_b is not None and stored_b.status is ApprovalStatus.PENDING
+    assert stored_intent_b is not None
+    assert stored_intent_b.authorization_state is CallAuthorizationState.PENDING
+    # Unscoped still sweeps everything that is left.
+    assert [a.id for a in await approval_service.expire_stale()] == [approval_b.id]
+
+
+async def test_rejecting_the_only_pending_round_two_approval_routes_to_replan(
+    approval_service: ApprovalService, database: Database, call_mission: Mission
+) -> None:
+    """Round 1 was approved *and executed*; its historical APPROVED record must
+    not carry the mission back to CALL_AUTHORIZED when round 2 is rejected."""
+    await set_mission_status(database, call_mission, MissionStatus.CALL_PLAN_READY)
+    first = await persist_intent(database, make_intent(call_mission.id))
+    first_approval = await approval_service.request(first)
+    await approval_service.decide(first_approval.id, "APPROVED", "tester")
+    async with database.session() as session:
+        await CallRunRepository(session).add(
+            CallRun(
+                mission_id=call_mission.id,
+                call_intent_id=first.id,
+                status=CallStatus.COMPLETED,
+                is_simulated=True,
+            )
+        )
+    await set_mission_status(database, call_mission, MissionStatus.CALL_AUTHORIZATION_PENDING)
+    second = await persist_intent(database, make_intent(call_mission.id, purpose="round two"))
+    second_approval = await approval_service.request(second)
+    await approval_service.decide(second_approval.id, "REJECTED", "tester")
+    async with database.session() as session:
+        mission = await MissionRepository(session).get(call_mission.id)
+    assert mission is not None and mission.status is MissionStatus.REPLAN_DECISION_RUNNING
+
+
 async def test_chat_text_in_the_mission_cannot_authorize(
     approval_service: ApprovalService,
     call_gate: CallGate,

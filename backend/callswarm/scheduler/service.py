@@ -397,7 +397,7 @@ class SchedulerWorker:
                 self._settings,
                 mission,
                 now,
-                simulated=self._calls.provider.is_simulated,
+                simulated=self._calls.is_simulated,
             )
         except CallProviderError as exc:
             message = str(exc)
@@ -427,7 +427,23 @@ class SchedulerWorker:
             simulated=result.run.is_simulated,
         )
         if self._after_call is not None:
-            await self._after_call(mission.id)
+            # The call was placed and recorded; the job's outcome is settled.
+            # A failure while resuming the mission loop is reported as an
+            # event, never as a FAILED job that would misdescribe the dial.
+            try:
+                await self._after_call(mission.id)
+            except Exception as exc:  # isolate the resume from the job outcome
+                logger.exception("post-call resume failed for mission %s", mission.id)
+                await self._emit(
+                    mission.id,
+                    "The scheduled call was placed and recorded, but resuming the mission "
+                    f"afterwards failed: {type(exc).__name__}. The job is complete; the "
+                    "mission needs a manual advance.",
+                    job_id=job.id,
+                    call_intent_id=intent.id,
+                    call_run_id=result.run.id,
+                    resume_error=type(exc).__name__,
+                )
         return JobResult(
             job_id=job.id,
             job_type=job.job_type,

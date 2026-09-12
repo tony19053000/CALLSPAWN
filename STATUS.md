@@ -12,7 +12,7 @@ Phase 5b complete → audit corrections C-2…C-8 (see 2026-09-12 audit entry) �
 
 ## Current ticket
 
-Audit correction C-2 — evidence supersession for same-recipient re-quotes.
+Audit correction C-4 — wake `WAITING_FOR_CALL` agents, score agent-created intents, surface `AgentRequest`s.
 
 ## Completed
 
@@ -73,10 +73,10 @@ Nothing.
 
 | Suite | State |
 | --- | --- |
-| Unit + integration (backend) | 571 passed — `backend/.venv/bin/python -m pytest` |
+| Unit + integration (backend) | 586 passed — `backend/.venv/bin/python -m pytest` |
 | End-to-end | not created (CS-060) |
 | Lint (ruff) | All checks passed |
-| Typecheck (mypy, strict) | Success: no issues found in 112 source files |
+| Typecheck (mypy, strict) | Success: no issues found in 113 source files |
 | Build (frontend) | not created (CS-050) |
 
 Test suite blocks all socket connects via `tests/conftest.py`; runs with `CALL_PROVIDER=fake`, `CALLE_LIVE_CALLS_ENABLED=false`.
@@ -87,7 +87,7 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 
 ## Latest git commit
 
-`e994269 feat(backend): add Phase 5a evidence engine, replanning and constraint revision` — Phase 5b commit follows this update.
+`a02340a feat(backend): add Phase 5b optimizer, critic, scheduler and orchestrator loop` — Batch A commit follows this update.
 
 ## Context state log
 
@@ -212,5 +212,7 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 - C-6 Read endpoints for the UI (agents, strategies, calls, gaps, decisions) and plan acceptance → `COMPLETE`.
 - C-7 Free-text mission message → validated `ConstraintChange` (user confirms) so the center panel can steer a running mission.
 - C-8 Tests for each of the above.
+
+**Batch A (C-2, C-3, Phase 5b low findings) — reviewer PASS 2026-09-12 (Opus).** `EvidenceEngine.supersede`; `CallService._finalize` supersedes a same-recipient (phone-hash) prior PHONE/SIMULATED claim only for `NEGOTIATION_ROUND` / `FOLLOW_UP`; different recipient, WEB prior, verification and clarification still CONFLICT. A negotiated 115000 → 105000 now prices at 105000 with the older row STALE and visible in the trace. Optimizer `resolve_locks` pins a locked component to the candidate the user last saw; an unresolvable lock is an uncertainty on every option, never silent. `CallService.is_simulated`; `max_steps` clamped; `expire_stale(mission_id=)`; scheduler resume errors no longer fail a placed call's job; `_advance_mission` ignores approvals whose intent already ran. One e2e assertion corrected: the same recipient restating a price is one source (STALE + PHONE_SUPPORTED), not MULTI_SOURCE. 586 tests. Two medium findings carried into Batch B: terminal call event lists a now-PHONE_SUPPORTED claim as conflicted; `source_key` is not recipient-aware for VERIFICATION/ONE_SHOT repeats to the same number.
 
 **Must not be changed accidentally (Phase 5b).** `effective_total` pricing from claims only; `select_options` distinct-signature rule; `Critic._verdict` severity rule; scheduler conditional claim; the loop's `USER_NEEDED_STATES` set.

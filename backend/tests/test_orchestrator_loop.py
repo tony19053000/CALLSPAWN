@@ -436,11 +436,17 @@ async def test_loop_end_to_end_over_the_simple_scenario(
         ReplanAction.PROCEED_TO_OPTIMIZATION,
     ]
     assert decisions[2].trigger.value == "CRITIC_FAIL"
-    # Two calls quoting the same price corroborate each other.
-    quoted = [c for c in claims if c.predicate == "quoted_price" and c.entity_id == northwind.id]
-    assert len(quoted) == 2 and all(
-        c.evidence_status.value == "MULTI_SOURCE_SUPPORTED" for c in quoted
+    # The negotiation round re-quoted the same recipient: the earlier statement
+    # is superseded (kept, STALE) and the later one stands alone. The same
+    # recipient twice is one source, never multi-source corroboration.
+    quoted = sorted(
+        (c for c in claims if c.predicate == "quoted_price" and c.entity_id == northwind.id),
+        key=lambda c: (c.timestamp, c.id),
     )
+    assert len(quoted) == 2
+    assert quoted[0].evidence_status.value == "STALE"
+    assert quoted[0].superseded_by == quoted[1].id
+    assert quoted[1].evidence_status.value == "PHONE_SUPPORTED"
 
     # Options: distinct, every figure traced, simulated/fixture lineage flagged.
     assert 2 <= len(options) <= 3
@@ -522,6 +528,37 @@ async def test_max_steps_bounds_a_run(
     step = await client.post(f"/api/missions/{mission.id}/advance")
     assert step.json()["status"] == "SWARM_READY"
     assert fake_llm.remaining == 0
+
+
+async def test_requested_max_steps_is_clamped_to_the_configured_ceiling(
+    settings: Settings, fake_llm: FakeLLMProvider
+) -> None:
+    configured = settings.model_copy(
+        update={"research_fixture_dir": str(SCENARIOS), "orchestrator_max_steps": 2}
+    )
+    application = create_app(configured, llm_provider=fake_llm)
+    async with application.router.lifespan_context(application):
+        database: Database = application.state.database
+        mission = Mission(
+            user_goal="Choose a service provider for 60 units",
+            status=MissionStatus.MISSION_SPEC_READY,
+            authority_policy=AuthorityPolicy(calls_allowed=True, max_call_count=3),
+            call_budget=CallBudget(max_calls=3),
+        )
+        mission.spec = MissionSpec(
+            mission_id=mission.id,
+            summary="select a service provider that can handle 60 units",
+            objectives=["select a service provider with enough capacity"],
+        )
+        async with database.session() as session:
+            await MissionRepository(session).add(mission)
+        fake_llm.enqueue(STRATEGIES, SWARM)
+        transport = ASGITransport(app=application)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as http:
+            run = await http.post(f"/api/missions/{mission.id}/run", json={"max_steps": 50})
+    assert run.status_code == 200, run.text
+    assert run.json()["steps"] == 2 and run.json()["stopped_because"] == "max_steps reached"
+    assert run.json()["status"] == "SWARM_READY"
 
 
 async def test_intake_states_are_not_advanced_by_the_loop(

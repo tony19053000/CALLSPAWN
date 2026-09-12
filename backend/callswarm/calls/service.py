@@ -21,6 +21,13 @@ intent to evidence:
       and ``finalize_run`` completes it later from a re-read of the
       authoritative state (webhook receiver or poller)
 
+After a ``NEGOTIATION_ROUND`` or ``FOLLOW_UP`` run, an earlier active phone
+claim on the same subject and predicate whose call went to the **same
+recipient** (compared by phone hash, never by number) is superseded: it stays
+as ``STALE`` with ``superseded_by`` and the new statement stands alone. A
+prior claim from a different recipient, from the web or from a fixture keeps
+conflicting; verification and clarification runs never supersede.
+
 Claims from a simulated run are ``source_type=SIMULATED``; from a real run
 ``PHONE``. Either way the status is ``PHONE_SUPPORTED``: a phone claim records
 what was *said*, never verified truth. A ``structured_result`` of ``None``
@@ -34,7 +41,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pydantic import Field
@@ -53,11 +60,18 @@ from callswarm.calls.schema import validate_result_against_schema
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
 from callswarm.evidence import EvidenceEngine
+from callswarm.evidence.engine import (
+    ACTIVE_STATUSES,
+    PHONE_TYPES,
+    group_key,
+    is_attribute_claim,
+)
 from callswarm.models import (
     ActivityEvent,
     ActivityEventType,
     CallBudget,
     CallIntent,
+    CallPattern,
     CallRun,
     CallStatus,
     DomainModel,
@@ -67,6 +81,7 @@ from callswarm.models import (
     MissionStatus,
     SourceType,
     WebhookEventType,
+    hash_phone,
     utcnow,
 )
 from callswarm.orchestrator.state_machine import MissionStateMachine
@@ -102,10 +117,23 @@ def select_call_provider(
     raise CallProviderNotAvailable(f"unknown CALL_PROVIDER {settings.call_provider!r}")
 
 
+# Patterns in which a later statement from the same recipient replaces the
+# earlier one. Verification and clarification compare; they never replace.
+SUPERSEDING_PATTERNS: frozenset[CallPattern] = frozenset(
+    {CallPattern.NEGOTIATION_ROUND, CallPattern.FOLLOW_UP}
+)
+CALL_RUN_REFERENCE_PREFIX = "call_run:"
+RECIPIENT_QUALIFIER = "recipient:"
+
+
 class CallExecutionResult(DomainModel):
     run: CallRun
     claims: list[EvidenceClaim] = Field(default_factory=list)
     result_validation_failed: bool = False
+    superseded_claim_ids: list[str] = Field(
+        default_factory=list,
+        description="Earlier claims from the same recipient marked STALE by this run",
+    )
     pending: bool = Field(
         default=False,
         description="The run is queued or in progress; the terminal result arrives later",
@@ -151,6 +179,36 @@ def _recipient_entity(intent: CallIntent, recipient_ref: str) -> str | None:
         if recipient_ref in (recipient.entity_id, f"recipient-{index}"):
             return recipient.entity_id
     return None
+
+
+def run_id_of(claim: EvidenceClaim) -> str | None:
+    """The call run a claim came from, or ``None`` for any other source."""
+    base = claim.source_reference.split(";", 1)[0].strip()
+    if not base.startswith(CALL_RUN_REFERENCE_PREFIX):
+        return None
+    return base[len(CALL_RUN_REFERENCE_PREFIX) :] or None
+
+
+def recipient_hash_of(intent: CallIntent, claim: EvidenceClaim) -> str | None:
+    """The phone hash of the recipient a call claim is about: the one named
+    by a ``;recipient:<ref>`` qualifier, else the first recipient (task-level
+    results describe recipient 0's candidate). Hashes only — a raw number
+    never leaves the intent."""
+    recipient = intent.recipients[0] if intent.recipients else None
+    for qualifier in claim.source_reference.split(";")[1:]:
+        part = qualifier.strip()
+        if part.startswith(RECIPIENT_QUALIFIER):
+            ref = part[len(RECIPIENT_QUALIFIER) :]
+            recipient = next(
+                (
+                    r
+                    for index, r in enumerate(intent.recipients)
+                    if ref in (r.entity_id, f"recipient-{index}")
+                ),
+                None,
+            )
+            break
+    return None if recipient is None else hash_phone(recipient.phone_e164)
 
 
 def claims_from_run(
@@ -254,6 +312,11 @@ class CallService:
         # The only way call results become claims: the engine reconciles them
         # against prior evidence and never assigns a verified-truth status.
         self._evidence = evidence or EvidenceEngine(database, emitter)
+
+    @property
+    def is_simulated(self) -> bool:
+        """Whether every call this service places is simulated (fake provider)."""
+        return self.provider.is_simulated
 
     async def _emit(self, mission_id: str, summary: str, **payload: object) -> None:
         await self._emitter.emit(
@@ -408,13 +471,16 @@ class CallService:
                 simulated=stored.is_simulated,
             )
             return CallExecutionResult(run=stored, pending=True)
-        claims, validation_failed = await self._finalize(stored, intent, mission)
+        claims, validation_failed, superseded = await self._finalize(stored, intent, mission)
         if advance_mission:
             await self.mark_results_received(
                 mission.id, f"call run {stored.id} {stored.status.value}"
             )
         return CallExecutionResult(
-            run=stored, claims=claims, result_validation_failed=validation_failed
+            run=stored,
+            claims=claims,
+            result_validation_failed=validation_failed,
+            superseded_claim_ids=superseded,
         )
 
     async def mark_results_received(self, mission_id: str, trigger: str) -> Mission:
@@ -487,12 +553,15 @@ class CallService:
             )
         if promoted is None:
             return await self._already_finalized(calle_call_id)
-        claims, validation_failed = await self._finalize(promoted, intent, mission)
+        claims, validation_failed, superseded = await self._finalize(promoted, intent, mission)
         await self.mark_results_received(
             mission.id, f"call run {promoted.id} {promoted.status.value}"
         )
         return CallExecutionResult(
-            run=promoted, claims=claims, result_validation_failed=validation_failed
+            run=promoted,
+            claims=claims,
+            result_validation_failed=validation_failed,
+            superseded_claim_ids=superseded,
         )
 
     async def _already_finalized(self, calle_call_id: str) -> CallExecutionResult:
@@ -532,8 +601,10 @@ class CallService:
 
     async def _finalize(
         self, stored: CallRun, intent: CallIntent, mission: Mission
-    ) -> tuple[list[EvidenceClaim], bool]:
-        """Turn a persisted terminal run into claims and events."""
+    ) -> tuple[list[EvidenceClaim], bool, list[str]]:
+        """Turn a persisted terminal run into claims and events. Returns the
+        stored claims, whether schema validation failed, and the ids of any
+        earlier same-recipient claims this run superseded."""
         validation_errors: list[str] = []
         if stored.structured_result is not None and intent.result_schema:
             validation_errors = validate_result_against_schema(
@@ -550,6 +621,10 @@ class CallService:
         )
         ingested = await self._evidence.ingest(claims, source=f"call_run:{stored.id}")
         claims = ingested.claims
+        superseded = await self._supersede_same_recipient(stored, intent, claims)
+        if superseded:
+            refreshed = {c.id: c for c in await self._claims_for_mission(mission.id)}
+            claims = [refreshed.get(c.id, c) for c in claims]
         for status in (CallStatus.IN_PROGRESS, stored.status):
             await self._emit(
                 mission.id,
@@ -588,7 +663,74 @@ class CallService:
             call_run_id=stored.id,
             source_type=source.value,
             claim_count=len(claims),
-            conflicted_claim_ids=ingested.conflicted_ids,
+            conflicted_claim_ids=[i for i in ingested.conflicted_ids if i not in superseded],
             corroborated_claim_ids=ingested.corroborated_ids,
+            superseded_claim_ids=superseded,
         )
-        return claims, bool(validation_errors)
+        return claims, bool(validation_errors), superseded
+
+    async def _claims_for_mission(self, mission_id: str) -> list[EvidenceClaim]:
+        async with self._database.session() as session:
+            return await EvidenceClaimRepository(session).list_by_mission(mission_id)
+
+    async def _supersede_same_recipient(
+        self, run: CallRun, intent: CallIntent, claims: Sequence[EvidenceClaim]
+    ) -> list[str]:
+        """After a negotiation round or follow-up, an earlier active phone
+        claim on the same subject and predicate from a *different* run to the
+        *same* recipient is superseded by this run's statement. Recipients
+        are compared by phone hash. Anything else — another recipient, a web
+        or fixture source, a run whose intent cannot be found — is left to
+        reconcile (and conflict) exactly as before."""
+        if intent.call_pattern not in SUPERSEDING_PATTERNS:
+            return []
+        fresh = [c for c in claims if is_attribute_claim(c) and c.source_type in PHONE_TYPES]
+        if not fresh:
+            return []
+        prior = [
+            c
+            for c in await self._claims_for_mission(run.mission_id)
+            if c.evidence_status in ACTIVE_STATUSES
+            and c.source_type in PHONE_TYPES
+            and is_attribute_claim(c)
+            and run_id_of(c) not in (None, run.id)
+        ]
+        if not prior:
+            return []
+        intents_by_run: dict[str, CallIntent | None] = {}
+        async with self._database.session() as session:
+            runs = CallRunRepository(session)
+            intents = CallIntentRepository(session)
+            for older in prior:
+                older_run_id = run_id_of(older)
+                assert older_run_id is not None
+                if older_run_id in intents_by_run:
+                    continue
+                older_run = await runs.get(older_run_id)
+                intents_by_run[older_run_id] = (
+                    None if older_run is None else await intents.get(older_run.call_intent_id)
+                )
+        superseded: list[str] = []
+        for newer in fresh:
+            newer_hash = recipient_hash_of(intent, newer)
+            if newer_hash is None:
+                continue
+            for older in prior:
+                if older.id in superseded or group_key(older) != group_key(newer):
+                    continue
+                if older.timestamp > newer.timestamp:
+                    continue
+                older_intent = intents_by_run.get(run_id_of(older) or "")
+                if older_intent is None or older_intent.mission_id != run.mission_id:
+                    continue
+                if recipient_hash_of(older_intent, older) != newer_hash:
+                    continue
+                await self._evidence.supersede(
+                    run.mission_id,
+                    older.id,
+                    newer.id,
+                    f"{intent.call_pattern.value.lower().replace('_', ' ')} with the same "
+                    f"recipient restated {newer.predicate}",
+                )
+                superseded.append(older.id)
+        return superseded

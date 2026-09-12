@@ -42,6 +42,7 @@ from callswarm.orchestrator.state_machine import MissionStateMachine
 from callswarm.persistence import (
     ApprovalRepository,
     CallIntentRepository,
+    CallRunRepository,
     Database,
     MissionRepository,
 )
@@ -192,13 +193,22 @@ class ApprovalService:
         await self._advance_mission(updated.mission_id)
         return updated
 
-    async def expire_stale(self, *, now: datetime | None = None) -> list[Approval]:
-        """Mark every ``PENDING`` approval past its expiry ``EXPIRED``."""
+    async def expire_stale(
+        self, *, now: datetime | None = None, mission_id: str | None = None
+    ) -> list[Approval]:
+        """Mark every ``PENDING`` approval past its expiry ``EXPIRED`` — for
+        one mission when ``mission_id`` is given, otherwise for all."""
         moment = now or utcnow()
         expired: list[Approval] = []
         async with self._database.session() as session:
             repo = ApprovalRepository(session)
-            for mission in await MissionRepository(session).list_all():
+            mission_repo = MissionRepository(session)
+            if mission_id is None:
+                missions = await mission_repo.list_all()
+            else:
+                one = await mission_repo.get(mission_id)
+                missions = [] if one is None else [one]
+            for mission in missions:
                 for approval in await repo.list_by_mission(mission.id):
                     if (
                         approval.status is ApprovalStatus.PENDING
@@ -282,6 +292,17 @@ class ApprovalService:
         if mission.status is not MissionStatus.CALL_AUTHORIZATION_PENDING:
             return
         approvals = await self.list_for_mission(mission_id)
+        # Only approvals for intents that have not been dialed count: an
+        # APPROVED record whose call already ran authorizes nothing further.
+        async with self._database.session() as session:
+            runs = CallRunRepository(session)
+            executed = {
+                a.subject_id
+                for a in approvals
+                if a.subject_type is ApprovalSubjectType.CALL_INTENT
+                and await runs.list_by_intent(a.subject_id)
+            }
+        approvals = [a for a in approvals if a.subject_id not in executed]
         if any(a.status is ApprovalStatus.APPROVED for a in approvals):
             await self._machine.propose_transition(
                 mission, MissionStatus.CALL_AUTHORIZED, "a call was approved"

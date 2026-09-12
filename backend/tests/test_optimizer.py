@@ -3,6 +3,7 @@ constraints."""
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -17,6 +18,7 @@ from callswarm.models import (
     HardConstraint,
     Mission,
     MissionSpec,
+    PlanComponent,
     PlanOption,
     SoftPreference,
     SourceType,
@@ -32,6 +34,7 @@ from callswarm.optimizer import (
     component_keys,
     cost_figure,
     effective_total,
+    resolve_locks,
     select_options,
 )
 from callswarm.optimizer.engine import evaluate
@@ -510,3 +513,155 @@ async def test_options_survive_without_the_model(
         not any(t.startswith("assessment") for t in o.tradeoffs) for o in options
     )
     assert fake_llm.calls and fake_llm.calls[0].schema_name == "QualitativeAssessmentSet"
+
+
+# --- C-3: locked components ----------------------------------------------------------------
+
+
+def _plain_world(mission: Mission) -> dict[str, Any]:
+    """Two primaries with no inclusions (A costlier), one add-on both need."""
+    mid = mission.id
+    a = candidate(mid, "Alpha Co", PRIMARY, capacity=100)
+    b = candidate(mid, "Beta Co", PRIMARY, capacity=100)
+    x = candidate(mid, "Extra Ltd", ADD_ON)
+    claims = [claim(a, "price", 900), claim(b, "price", 700), claim(x, "price", 300)]
+    return {"mission": mission, "a": a, "b": b, "x": x, "claims": claims}
+
+
+async def _prior_option(
+    database: Database, world: dict[str, Any], primary: CandidateEntity
+) -> None:
+    """What the user last saw: ``primary`` filling the primary component."""
+    async with database.session() as session:
+        await PlanOptionRepository(session).add(
+            PlanOption(
+                mission_id=world["mission"].id,
+                name="Best Overall",
+                components=[
+                    PlanComponent(name="primary service", entity_id=primary.id, cost=900),
+                    PlanComponent(name="add on", entity_id=world["x"].id, cost=300),
+                ],
+                total_cost=1200,
+                hard_constraints_passed=True,
+            )
+        )
+
+
+async def _run_locked(
+    optimizer: Optimizer,
+    world: dict[str, Any],
+    database: Database,
+    *,
+    locked: list[str],
+    budget: float,
+) -> list[PlanOption]:
+    mission: Mission = world["mission"]
+    spec = make_spec(
+        mission.id,
+        constraints=[
+            HardConstraint(key="max_budget", operator=ConstraintOperator.LE, value=budget)
+        ],
+    ).model_copy(update={"locked_components": locked})
+    async with database.session() as session:
+        mission = await MissionRepository(session).update(mission.model_copy(update={"spec": spec}))
+    return await optimizer.build_options(
+        mission,
+        [world["a"], world["b"], world["x"]],
+        world["claims"],
+        [strategy(mission.id, [PRIMARY, ADD_ON])],
+    )
+
+
+def test_assemble_admits_only_the_locked_filler(mission: Mission) -> None:
+    world = _plain_world(mission)
+    a, b, x = world["a"], world["b"], world["x"]
+    spec = make_spec(mission.id)
+    free = assemble(
+        spec,
+        [strategy(mission.id, [PRIMARY, ADD_ON])],
+        [a, b, x],
+        world["claims"],
+        max_combinations=100,
+    )
+    assert {p.assignments["primary_service"].id for p in free} == {a.id, b.id}
+    held = assemble(
+        spec,
+        [strategy(mission.id, [PRIMARY, ADD_ON])],
+        [a, b, x],
+        world["claims"],
+        max_combinations=100,
+        locked_assignments={"primary service": a.id},
+    )
+    assert held and all(p.assignments["primary_service"].id == a.id for p in held)
+    assert all(p.locked == frozenset({"primary_service"}) for p in held)
+    priced = effective_total(held[0], world["claims"], [a, b, x])
+    by_name = {c.name: c for c in priced.components}
+    assert by_name["primary service"].locked and by_name["primary service"].entity_id == a.id
+    assert not by_name["add on"].locked
+
+
+def test_resolve_locks_uses_the_most_recent_option_and_reports_unassigned(
+    mission: Mission,
+) -> None:
+    older = PlanOption(
+        mission_id=mission.id,
+        name="Lowest Cost",
+        components=[PlanComponent(name="primary service", entity_id="old-entity")],
+    )
+    newer = PlanOption(
+        mission_id=mission.id,
+        name="Best Overall",
+        stale=True,  # stale still counts: it is what the user saw
+        components=[PlanComponent(name="Primary Service", entity_id="new-entity")],
+        created_at=older.created_at + timedelta(seconds=1),
+    )
+    resolution = resolve_locks(["primary service", "add on", ""], [older, newer])
+    assert resolution.assignments == {"primary_service": "new-entity"}
+    assert resolution.unresolved == ["add_on"]
+    assert resolution.uncertainties == [
+        "locked component add_on has no prior assignment; lock not applied"
+    ]
+
+
+async def test_lock_keeps_the_prior_filler_under_a_tighter_budget(
+    optimizer: Optimizer, mission: Mission, database: Database, fake_llm: FakeLLMProvider
+) -> None:
+    world = _plain_world(mission)
+    a, b = world["a"], world["b"]
+    await _prior_option(database, world, a)
+    fake_llm.enqueue({"assessments": []}, {"assessments": []})
+    # Without the lock the cheaper primary wins the cost axis.
+    free = await _run_locked(optimizer, world, database, locked=[], budget=1250)
+    cheapest = next(o for o in free if o.name == "Lowest Cost")
+    assert {c.entity_id for c in cheapest.components} >= {b.id}
+    assert all(not c.locked for o in free for c in o.components)
+    # With the lock every option keeps what the user saw, and says so.
+    held = await _run_locked(optimizer, world, database, locked=["primary service"], budget=1250)
+    assert held
+    for option in held:
+        primary = next(c for c in option.components if c.name == "primary service")
+        assert primary.entity_id == a.id and primary.locked
+        assert primary.notes == "kept: locked by the user"
+        assert b.id not in {c.entity_id for c in option.components}
+        assert not any("lock not applied" in u for u in option.uncertainties)
+        assert option.total_cost == 1200 and option.hard_constraints_passed
+    async with database.session() as session:
+        events = await ActivityEventRepository(session).list_by_mission(mission.id)
+    assert any(e.payload.get("locked_components") == ["primary_service"] for e in events)
+
+
+async def test_lock_without_a_prior_assignment_is_reported_not_ignored(
+    optimizer: Optimizer, mission: Mission, database: Database, fake_llm: FakeLLMProvider
+) -> None:
+    world = _plain_world(mission)
+    fake_llm.enqueue({"assessments": []})
+    options = await _run_locked(optimizer, world, database, locked=["primary service"], budget=1250)
+    assert len(options) >= 2
+    message = "locked component primary_service has no prior assignment; lock not applied"
+    assert all(message in o.uncertainties for o in options)
+    assert all(not c.locked for o in options for c in o.components)
+    # Unconstrained: the cheaper primary is still available.
+    assert any(world["b"].id in {c.entity_id for c in o.components} for o in options)
+    async with database.session() as session:
+        events = await ActivityEventRepository(session).list_by_mission(mission.id)
+    assert any(e.payload.get("unresolved_locks") == ["primary_service"] for e in events)

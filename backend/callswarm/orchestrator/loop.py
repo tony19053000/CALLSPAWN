@@ -243,7 +243,7 @@ class MissionOrchestrator:
         if status in TERMINAL_STATES or status in USER_NEEDED_STATES:
             if status is S.CALL_AUTHORIZATION_PENDING:
                 # Expiries are the only thing that may move a waiting mission.
-                await self._approvals.expire_stale()
+                await self._approvals.expire_stale(mission_id=mission_id)
                 return (await self._mission(mission_id)).status
             return status
         if status in INTAKE_STATES or mission.spec is None:
@@ -267,8 +267,10 @@ class MissionOrchestrator:
 
     async def run_until_blocked(self, mission_id: str, max_steps: int | None = None) -> RunResult:
         """Advance until the user is needed, the mission ends, no step makes
-        progress, or ``max_steps`` (default ``ORCHESTRATOR_MAX_STEPS``) is hit."""
-        limit = max_steps if max_steps is not None else self._settings.orchestrator_max_steps
+        progress, or ``max_steps`` is hit. ``ORCHESTRATOR_MAX_STEPS`` is the
+        ceiling: a larger request is clamped to it, never honoured."""
+        ceiling = self._settings.orchestrator_max_steps
+        limit = ceiling if max_steps is None else max(1, min(max_steps, ceiling))
         status = (await self._mission(mission_id)).status
         steps = 0
         reason = "max_steps reached"

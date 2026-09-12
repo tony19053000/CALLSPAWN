@@ -4,7 +4,9 @@ time."""
 from __future__ import annotations
 
 import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -12,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from httpx import AsyncClient
 
+from callswarm import scheduler as scheduler_pkg
 from callswarm.approvals import ApprovalService
 from callswarm.calls.fake import FakeCallProvider, FakeScript
 from callswarm.calls.gates import CallGate
@@ -213,6 +216,69 @@ async def test_already_executed_intent_is_not_redialed(
     assert result.status is ScheduledJobStatus.DONE and "already executed" in result.reason
     assert len(await runs_for(database, call_mission.id)) == 1
     assert (await job_status(database, job.id))[0] is ScheduledJobStatus.DONE
+
+
+async def test_resume_failure_after_a_placed_call_keeps_the_job_done(
+    scheduler: Scheduler,
+    call_service: CallService,
+    approval_service: ApprovalService,
+    call_gate: CallGate,
+    database: Database,
+    emitter: ActivityEventEmitter,
+    settings: Settings,
+    state_machine: MissionStateMachine,
+    call_mission: Mission,
+    fake_provider: FakeCallProvider,
+) -> None:
+    """The dial happened and was recorded; a failure while resuming the
+    mission loop afterwards is an event, not a FAILED job."""
+    intent, _ = await approved_intent(database, approval_service, call_mission)
+    job = await scheduler.schedule(
+        call_mission.id, "FOLLOW_UP_CALL", PAST, {"call_intent_id": intent.id}
+    )
+    fake_provider.script(FakeScript(structured_result={"answer": "yes"}), intent_id=intent.id)
+    resumed: list[str] = []
+
+    async def broken_resume(mission_id: str) -> None:
+        resumed.append(mission_id)
+        raise RuntimeError("loop exploded")
+
+    worker = SchedulerWorker(
+        scheduler,
+        call_service,
+        approval_service,
+        call_gate,
+        database,
+        emitter,
+        settings,
+        state_machine,
+        after_call=broken_resume,
+    )
+    [result] = await worker.tick()
+    assert resumed == [call_mission.id]
+    assert result.status is ScheduledJobStatus.DONE and result.call_run_id is not None
+    assert await job_status(database, job.id) == (ScheduledJobStatus.DONE, "call run completed")
+    assert len(await runs_for(database, call_mission.id)) == 1
+    async with database.session() as session:
+        events = await ActivityEventRepository(session).list_by_mission(call_mission.id)
+    resume_events = [e for e in events if e.payload.get("resume_error") == "RuntimeError"]
+    assert len(resume_events) == 1
+    assert "placed and recorded" in resume_events[0].summary
+    assert resume_events[0].payload["job_id"] == job.id
+    assert "loop exploded" not in resume_events[0].summary
+
+
+def test_scheduler_package_never_touches_the_provider() -> None:
+    """The scheduler dials only through ``CallService``; it never reaches
+    for the provider, not even to read a flag."""
+    package = Path(inspect.getfile(scheduler_pkg)).parent
+    offenders = [
+        f"{path.name}:{n}: {line.strip()}"
+        for path in package.glob("*.py")
+        for n, line in enumerate(path.read_text().splitlines(), start=1)
+        if "provider." in line
+    ]
+    assert offenders == []
 
 
 # --- every gate at fire time --------------------------------------------------------------

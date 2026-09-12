@@ -18,6 +18,10 @@ pass for verified truth, and the engine never assigns one. Staleness marks a
 claim ``STALE`` and keeps it; rejection marks it ``REJECTED`` with a reason.
 Provenance survives derivation: a ``DERIVED`` claim records its inputs and
 inherits ``simulated_lineage`` when any input is fixture or simulated.
+:meth:`EvidenceEngine.supersede` lets a later phone statement from the same
+source replace an earlier one (the earlier row stays, STALE, pointing at its
+successor through ``superseded_by``); the caller decides *when* that applies,
+the engine only enforces that it is lawful.
 
 Nothing here names a domain: subjects, predicates and values are opaque.
 """
@@ -479,6 +483,73 @@ class EvidenceEngine:
                 stale_ids=[c.id for c in stale],
                 superseded_by=superseded_by,
             )
+        return stale
+
+    async def supersede(
+        self, mission_id: str, older_claim_id: str, newer_claim_id: str, reason: str
+    ) -> EvidenceClaim:
+        """Mark ``older_claim_id`` STALE because ``newer_claim_id`` restates the
+        same subject and predicate from the same phone source at a later time
+        (a negotiation round, a follow-up). The older row is kept with
+        ``superseded_by`` set, so the trace still shows the earlier value;
+        the group is then re-reconciled without it.
+
+        Only a PHONE or SIMULATED claim can be superseded, and only by an
+        active attribute claim of the same subject and predicate; anything
+        else raises ``ValueError``. A web or fixture claim keeps conflicting
+        with a later phone statement — a page and a call are different
+        sources, and the engine never lets one silently replace the other.
+        """
+        if not reason.strip():
+            raise ValueError("a supersession reason is required")
+        if older_claim_id == newer_claim_id:
+            raise ValueError("a claim cannot supersede itself")
+        async with self._database.session() as session:
+            repo = EvidenceClaimRepository(session)
+            older = await repo.get(older_claim_id)
+            newer = await repo.get(newer_claim_id)
+            if older is None or older.mission_id != mission_id:
+                raise KeyError(f"claim {older_claim_id!r} not found in mission {mission_id}")
+            if newer is None or newer.mission_id != mission_id:
+                raise KeyError(f"claim {newer_claim_id!r} not found in mission {mission_id}")
+            if older.evidence_status is EvidenceStatus.STALE and older.superseded_by == newer.id:
+                return older  # idempotent
+            if group_key(older) != group_key(newer):
+                raise ValueError("supersession requires the same subject and predicate")
+            if older.source_type not in PHONE_TYPES:
+                raise ValueError(
+                    f"only a phone or simulated claim can be superseded, not "
+                    f"{older.source_type.value}"
+                )
+            if not (is_attribute_claim(older) and is_attribute_claim(newer)):
+                raise ValueError("only attribute claims take part in supersession")
+            if older.evidence_status not in ACTIVE_STATUSES:
+                raise ValueError(f"claim {older.id!r} is {older.evidence_status.value}, not active")
+            if newer.evidence_status not in ACTIVE_STATUSES:
+                raise ValueError(f"claim {newer.id!r} is {newer.evidence_status.value}, not active")
+            if older.timestamp > newer.timestamp:
+                raise ValueError("the superseding claim must not be older than the superseded one")
+            stale = await repo.update(
+                older.model_copy(
+                    update={
+                        "evidence_status": EvidenceStatus.STALE,
+                        "status_reason": reason,
+                        "superseded_by": newer.id,
+                        "conflicts": [],
+                    }
+                )
+            )
+            key = group_key(stale)
+            group = [c for c in await repo.list_by_mission(mission_id) if group_key(c) == key]
+            await self._reconcile_groups(repo, {key: group}, [key])
+        await self._emit(
+            mission_id,
+            f"Earlier statement on '{stale.predicate}' for {stale.subject} superseded by a "
+            f"later one from the same source; the earlier value is kept as STALE — {reason}",
+            older_claim_id=stale.id,
+            newer_claim_id=newer.id,
+            reason=reason,
+        )
         return stale
 
     async def reject(self, claim_id: str, reason: str) -> EvidenceClaim:
