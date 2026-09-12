@@ -64,6 +64,9 @@ SOURCE_BEARING: frozenset[SourceType] = frozenset(
 SIMULATED_TYPES: frozenset[SourceType] = frozenset({SourceType.FIXTURE, SourceType.SIMULATED})
 PHONE_TYPES: frozenset[SourceType] = frozenset({SourceType.PHONE, SourceType.SIMULATED})
 WEB_TYPES: frozenset[SourceType] = frozenset({SourceType.WEB, SourceType.FIXTURE})
+# Qualifier the call layer appends to a phone claim's source_reference so the
+# recipient (a phone hash, never a number) can be told apart from the call run.
+RECIPIENT_HASH_QUALIFIER = "recipient_hash:"
 
 # The only statuses a phone-sourced claim may ever hold. Asserted in code so a
 # future edit cannot quietly launder a phone statement into a fact.
@@ -108,12 +111,45 @@ def normalize_predicate(predicate: str) -> str:
     return normalize_key(predicate) or predicate.strip().lower()
 
 
-def source_key(claim: EvidenceClaim) -> tuple[str, str]:
-    """What counts as one source: the source type plus the base reference (the
+def producer_key(claim: EvidenceClaim) -> tuple[str, str]:
+    """The producer of a claim: the source type plus the base reference (the
     part before any ``;`` qualifier such as ``recipient:`` or a confidence
-    label). Two claims from the same call, the same page or the same fixture
-    are one source."""
+    label). Two claims from the same call run, the same page or the same
+    fixture share a producer; a re-ingest from the same producer supersedes."""
     return claim.source_type.value, claim.source_reference.split(";", 1)[0].strip()
+
+
+def recipient_hash_qualifier(claim: EvidenceClaim) -> str | None:
+    """The ``recipient_hash:<sha256>`` qualifier a call claim carries, if any.
+    Never a number: the call layer writes only the hash."""
+    for qualifier in claim.source_reference.split(";")[1:]:
+        part = qualifier.strip()
+        if part.startswith(RECIPIENT_HASH_QUALIFIER):
+            value = part[len(RECIPIENT_HASH_QUALIFIER) :].strip()
+            if value:
+                return value
+    return None
+
+
+RECIPIENT_SOURCE_KIND = "RECIPIENT"
+
+
+def source_key(claim: EvidenceClaim) -> tuple[str, str]:
+    """What counts as one *independent* source when counting support.
+
+    For web and fixture claims it is the producer (page or fixture). For phone
+    and simulated claims it is the **recipient**: the person on the other end
+    is the source, not the call, so two calls to the same number restating
+    the same value are one source and never multi-source corroboration. The
+    recipient is identified by the ``recipient_hash`` qualifier the call layer
+    writes; a claim without one falls back to its call run."""
+    if claim.source_type in PHONE_TYPES:
+        recipient = recipient_hash_qualifier(claim)
+        if recipient is not None:
+            # Type-agnostic on purpose: a simulated and a live claim from the
+            # same recipient are one source, never mutual corroboration.
+            return RECIPIENT_SOURCE_KIND, recipient
+    return producer_key(claim)
 
 
 def group_key(claim: EvidenceClaim) -> tuple[str, str]:
@@ -277,8 +313,9 @@ class EvidenceEngine:
 
         ``source`` is the producer's reference (``artifact:<id>``,
         ``call_run:<id>``); a claim without its own ``source_reference`` gets
-        it. A newer claim from the same source for the same subject and
-        predicate makes the older one STALE. Then every touched subject and
+        it. A newer claim from the same producer (:func:`producer_key`: the
+        same call run, page or fixture) for the same subject and predicate
+        makes the older one STALE. Then every touched subject and
         predicate is reconciled.
         """
         if not claims:
@@ -305,7 +342,7 @@ class EvidenceEngine:
                         if (
                             older.id != claim.id
                             and older.evidence_status in ACTIVE_STATUSES
-                            and source_key(older) == source_key(claim)
+                            and producer_key(older) == producer_key(claim)
                             and older.timestamp <= claim.timestamp
                         ):
                             superseded = older.model_copy(

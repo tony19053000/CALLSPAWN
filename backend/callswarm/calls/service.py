@@ -63,6 +63,7 @@ from callswarm.evidence import EvidenceEngine
 from callswarm.evidence.engine import (
     ACTIVE_STATUSES,
     PHONE_TYPES,
+    RECIPIENT_HASH_QUALIFIER,
     group_key,
     is_attribute_claim,
 )
@@ -72,6 +73,7 @@ from callswarm.models import (
     CallBudget,
     CallIntent,
     CallPattern,
+    CallRecipient,
     CallRun,
     CallStatus,
     DomainModel,
@@ -189,6 +191,25 @@ def run_id_of(claim: EvidenceClaim) -> str | None:
     return base[len(CALL_RUN_REFERENCE_PREFIX) :] or None
 
 
+def _recipient_by_ref(intent: CallIntent, ref: str) -> CallRecipient | None:
+    return next(
+        (
+            r
+            for index, r in enumerate(intent.recipients)
+            if ref in (r.entity_id, f"recipient-{index}")
+        ),
+        None,
+    )
+
+
+def _with_recipient_hash(reference: str, recipient: CallRecipient | None) -> str:
+    """Append the recipient's phone hash so the evidence engine can treat the
+    recipient — not the call run — as the source. Never the number."""
+    if recipient is None:
+        return reference
+    return f"{reference};{RECIPIENT_HASH_QUALIFIER}{hash_phone(recipient.phone_e164)}"
+
+
 def recipient_hash_of(intent: CallIntent, claim: EvidenceClaim) -> str | None:
     """The phone hash of the recipient a call claim is about: the one named
     by a ``;recipient:<ref>`` qualifier, else the first recipient (task-level
@@ -199,14 +220,7 @@ def recipient_hash_of(intent: CallIntent, claim: EvidenceClaim) -> str | None:
         part = qualifier.strip()
         if part.startswith(RECIPIENT_QUALIFIER):
             ref = part[len(RECIPIENT_QUALIFIER) :]
-            recipient = next(
-                (
-                    r
-                    for index, r in enumerate(intent.recipients)
-                    if ref in (r.entity_id, f"recipient-{index}")
-                ),
-                None,
-            )
+            recipient = _recipient_by_ref(intent, ref)
             break
     return None if recipient is None else hash_phone(recipient.phone_e164)
 
@@ -225,15 +239,23 @@ def claims_from_run(
     (the first recipient's candidate). Per-recipient ``structured_result``
     fields (fan-out) become claims about that recipient's candidate, whose
     subject comes from ``recipient_subjects`` keyed by ``recipient_ref``.
+    Every attribute claim carries a ``recipient_hash`` qualifier so the
+    evidence engine counts the recipient, not the run, as the source.
     """
     source_type = SourceType.SIMULATED if run.is_simulated else SourceType.PHONE
     reference = f"call_run:{run.id}"
-    entity_id = intent.recipients[0].entity_id if intent.recipients else None
+    first = intent.recipients[0] if intent.recipients else None
+    entity_id = first.entity_id if first is not None else None
     claims: list[EvidenceClaim] = []
     if run.structured_result is not None and result_valid:
         claims.extend(
             _structured_claims(
-                run, run.structured_result, subject, entity_id, source_type, reference
+                run,
+                run.structured_result,
+                subject,
+                entity_id,
+                source_type,
+                _with_recipient_hash(reference, first),
             )
         )
     subjects = recipient_subjects or {}
@@ -256,7 +278,10 @@ def claims_from_run(
                 subjects.get(recipient.recipient_ref, subject),
                 _recipient_entity(intent, recipient.recipient_ref),
                 source_type,
-                f"{reference};recipient:{recipient.recipient_ref}",
+                _with_recipient_hash(
+                    f"{reference};{RECIPIENT_QUALIFIER}{recipient.recipient_ref}",
+                    _recipient_by_ref(intent, recipient.recipient_ref),
+                ),
             )
         )
     if run.summary.strip():
@@ -622,9 +647,26 @@ class CallService:
         ingested = await self._evidence.ingest(claims, source=f"call_run:{stored.id}")
         claims = ingested.claims
         superseded = await self._supersede_same_recipient(stored, intent, claims)
+        conflicted_ids = list(ingested.conflicted_ids)
+        corroborated_ids = list(ingested.corroborated_ids)
         if superseded:
+            # Supersession re-reconciled the touched groups: a claim that
+            # conflicted only with the now-STALE statement is PHONE_SUPPORTED
+            # again, so the event reports the refreshed statuses, not the
+            # pre-supersession ones.
             refreshed = {c.id: c for c in await self._claims_for_mission(mission.id)}
             claims = [refreshed.get(c.id, c) for c in claims]
+            conflicted_ids = [
+                i
+                for i in conflicted_ids
+                if i in refreshed and refreshed[i].evidence_status is EvidenceStatus.CONFLICTED
+            ]
+            corroborated_ids = [
+                i
+                for i in corroborated_ids
+                if i in refreshed
+                and refreshed[i].evidence_status is EvidenceStatus.MULTI_SOURCE_SUPPORTED
+            ]
         for status in (CallStatus.IN_PROGRESS, stored.status):
             await self._emit(
                 mission.id,
@@ -663,8 +705,8 @@ class CallService:
             call_run_id=stored.id,
             source_type=source.value,
             claim_count=len(claims),
-            conflicted_claim_ids=[i for i in ingested.conflicted_ids if i not in superseded],
-            corroborated_claim_ids=ingested.corroborated_ids,
+            conflicted_claim_ids=conflicted_ids,
+            corroborated_claim_ids=corroborated_ids,
             superseded_claim_ids=superseded,
         )
         return claims, bool(validation_errors), superseded

@@ -130,6 +130,9 @@ class Settings(BaseSettings):
     agent_concurrency: int = Field(default=4, ge=1)
     # Maximum model turns one agent run may take before it is failed.
     agent_max_turns: int = Field(default=4, ge=1)
+    # How many times one agent may pause in WAITING_FOR_CALL (one per requested
+    # call intent) before the runner fails it instead of letting it loop.
+    agent_max_call_waits: int = Field(default=2, ge=1)
     # Token-overlap ratio above which two strategies or two agent responsibilities
     # count as duplicates.
     strategy_overlap_threshold: float = Field(default=0.6, ge=0.0, le=1.0)

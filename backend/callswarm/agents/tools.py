@@ -12,7 +12,9 @@ grants an agent exactly ``AgentSpec.allowed_tools``. In this phase:
   data and is fenced with ``untrusted_block`` before it reaches the model.
   Without a service the research tools are simply not registered;
 * ``calls.request_intent`` persists a ``CallIntent`` in ``PENDING``
-  authorization and never executes anything;
+  authorization, tagged with the requesting agent, and never executes
+  anything. The Call Strategy scores it with the gap-derived intents in the
+  next selection step; the model never assigns its priority;
 * ``orchestrator.request_agent`` persists an ``AgentRequest``; only the
   Orchestrator may act on it.
 """
@@ -297,6 +299,7 @@ class CallRequestIntentTool:
             expected_decision_impact=args.expected_decision_impact,
             information_gaps=list(args.information_gaps),
             authorization_state=CallAuthorizationState.PENDING,
+            requesting_agent_id=context.agent.id,
         )
         async with context.database.session() as session:
             stored = await CallIntentRepository(session).add(intent)

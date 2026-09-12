@@ -12,7 +12,7 @@ Phase 5b complete → audit corrections C-2…C-8 (see 2026-09-12 audit entry) �
 
 ## Current ticket
 
-Audit correction C-4 — wake `WAITING_FOR_CALL` agents, score agent-created intents, surface `AgentRequest`s.
+Audit correction C-5 — suppression write path and code-owned AI disclosure.
 
 ## Completed
 
@@ -73,10 +73,10 @@ Nothing.
 
 | Suite | State |
 | --- | --- |
-| Unit + integration (backend) | 586 passed — `backend/.venv/bin/python -m pytest` |
+| Unit + integration (backend) | 602 passed — `backend/.venv/bin/python -m pytest` |
 | End-to-end | not created (CS-060) |
 | Lint (ruff) | All checks passed |
-| Typecheck (mypy, strict) | Success: no issues found in 113 source files |
+| Typecheck (mypy, strict) | Success: no issues found in 114 source files |
 | Build (frontend) | not created (CS-050) |
 
 Test suite blocks all socket connects via `tests/conftest.py`; runs with `CALL_PROVIDER=fake`, `CALLE_LIVE_CALLS_ENABLED=false`.
@@ -87,7 +87,7 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 
 ## Latest git commit
 
-`a02340a feat(backend): add Phase 5b optimizer, critic, scheduler and orchestrator loop` — Batch A commit follows this update.
+`f16dd1b fix(backend): supersede same-recipient re-quotes, honour locked components, close Phase 5b review findings` — Batch B commit follows this update.
 
 ## Context state log
 
@@ -214,5 +214,7 @@ Default-off call posture and secret handling are specified in `05_SECURITY_SAFET
 - C-8 Tests for each of the above.
 
 **Batch A (C-2, C-3, Phase 5b low findings) — reviewer PASS 2026-09-12 (Opus).** `EvidenceEngine.supersede`; `CallService._finalize` supersedes a same-recipient (phone-hash) prior PHONE/SIMULATED claim only for `NEGOTIATION_ROUND` / `FOLLOW_UP`; different recipient, WEB prior, verification and clarification still CONFLICT. A negotiated 115000 → 105000 now prices at 105000 with the older row STALE and visible in the trace. Optimizer `resolve_locks` pins a locked component to the candidate the user last saw; an unresolvable lock is an uncertainty on every option, never silent. `CallService.is_simulated`; `max_steps` clamped; `expire_stale(mission_id=)`; scheduler resume errors no longer fail a placed call's job; `_advance_mission` ignores approvals whose intent already ran. One e2e assertion corrected: the same recipient restating a price is one source (STALE + PHONE_SUPPORTED), not MULTI_SOURCE. 586 tests. Two medium findings carried into Batch B: terminal call event lists a now-PHONE_SUPPORTED claim as conflicted; `source_key` is not recipient-aware for VERIFICATION/ONE_SHOT repeats to the same number.
+
+**Batch B (C-4a/b/c + Batch A medium findings) — reviewer FAIL then PASS 2026-09-12 (Opus).** Agent-created intents (`calls.request_intent`, now carrying `requesting_agent_id`) are scored by `CallStrategy.plan` through the same model-factors → `calls/scoring.py` → schema → approval path as gap-derived ones; identical proposals merge with an event. `_step_evidence_update` wakes `WAITING_FOR_CALL` agents whose intent reached a terminal run or a non-authorized state; the re-run receives the outcome as fenced untrusted data with every phone-shaped value masked (`_mask_values`); `AGENT_MAX_CALL_WAITS` (default 2) bounds the loop. Open `AgentRequest`s are replan inputs; `CREATE_SPECIALIST` accepts/rejects the cited request, `PROCEED_TO_OPTIMIZATION` closes the rest. `source_key` for phone-type claims is `("RECIPIENT", hash)` — the FAIL was a type-keyed variant that let a simulated and a live claim from one recipient corroborate each other. Reviewer probes: agent path cannot bypass approval, budget or prohibited-purpose gates; foreign request ids invalid; no digits in any event or model input. 602 tests. Low findings carried: `_refine_proposed` LLMError leaves a proposed intent unscored (agent stays waiting until the next selection round); merge key requires an identical gap set; research `NormalizationBatch` inputs carry raw fixture digits (pre-existing).
 
 **Must not be changed accidentally (Phase 5b).** `effective_total` pricing from claims only; `select_options` distinct-signature rule; `Critic._verdict` severity rule; scheduler conditional claim; the loop's `USER_NEEDED_STATES` set.

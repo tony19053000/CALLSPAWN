@@ -17,6 +17,9 @@ machine (``02_ARCHITECTURE.md``) with the components the earlier phases built:
     CALL_AUTHORIZED             PatternRunner per APPROVED intent (dialing only
                                 through CallService.execute_call) → CALL_RESULT_RECEIVED
     CALL_RESULT_RECEIVED        EVIDENCE_UPDATE_RUNNING → REPLAN_DECISION_RUNNING
+                                (agents WAITING_FOR_CALL on a settled intent
+                                are set READY here; the next research pass
+                                re-runs them with the call outcome as input)
     REPLAN_DECISION_RUNNING     ReplanEngine.decide (the model proposes, code applies)
     OPTIMIZATION_RUNNING        Optimizer → REVIEW_RUNNING
     REVIEW_RUNNING              Critic → REVIEW_PASSED → PLAN_OPTIONS_READY, or
@@ -40,12 +43,12 @@ from pydantic import Field
 
 from callswarm.agents.critic import Critic, CriticVerdict
 from callswarm.agents.factory import AgentFactory
-from callswarm.agents.runner import AgentRunner
+from callswarm.agents.runner import NEVER_RUNS_STATES, AgentRunner
 from callswarm.approvals import ApprovalService
 from callswarm.calls.patterns import PatternRunner
-from callswarm.calls.provider import CallProviderError
+from callswarm.calls.provider import NON_TERMINAL_STATUSES, CallProviderError
 from callswarm.calls.service import CallService
-from callswarm.calls.strategy import CallStrategy
+from callswarm.calls.strategy import CallStrategy, is_proposed_intent
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
 from callswarm.evidence import EvidenceEngine
@@ -53,6 +56,7 @@ from callswarm.llm import LLMError
 from callswarm.models import (
     ActivityEvent,
     ActivityEventType,
+    AgentRun,
     AgentSpec,
     AgentState,
     ApprovalStatus,
@@ -84,6 +88,7 @@ from callswarm.orchestrator.state_machine import (
 )
 from callswarm.persistence import (
     ActivityEventRepository,
+    AgentRunRepository,
     AgentSpecRepository,
     CallIntentRepository,
     CallRunRepository,
@@ -420,13 +425,16 @@ class MissionOrchestrator:
 
     async def _step_call_plan_ready(self, mission: Mission) -> None:
         """Resume an interrupted selection step: request approvals for
-        selected intents that have none, else fall through to replanning."""
+        selected intents that have none, else fall through to replanning.
+        An unscored agent-proposed intent is not selected: it waits for the
+        next selection round rather than skipping the scoring."""
         async with self._database.session() as session:
             intents = await CallIntentRepository(session).list_by_mission(mission.id)
         pending = [
             i
             for i in intents
             if i.authorization_state is CallAuthorizationState.PENDING
+            and not is_proposed_intent(i)
             and await self._approvals.latest_for_intent(i.id) is None
         ]
         if pending:
@@ -492,19 +500,25 @@ class MissionOrchestrator:
 
     async def _step_evidence_update(self, mission: Mission) -> None:
         resolved, new = await self._refresh_gaps(mission)
+        woken = await self._wake_call_bound_agents(mission.id)
         snapshot = await self._snapshot(mission.id)
         notices = await self._evidence.conflicts_affecting_decisions(mission, snapshot.surviving)
         await self._evidence.notify_conflicts(mission, notices)
         await self._emit(
             mission.id,
             f"Orchestrator: evidence updated; {resolved} gap(s) resolved, {new} new, "
-            f"{len(notices)} conflict(s) affect decisions.",
+            f"{len(notices)} conflict(s) affect decisions"
+            + (f"; {woken} specialist(s) woken by a call outcome." if woken else "."),
         )
         await self._machine.propose_transition(
             mission, S.REPLAN_DECISION_RUNNING, "evidence.updated"
         )
 
     async def _step_replan(self, mission: Mission) -> None:
+        # A mission can reach replanning without an evidence update (every call
+        # rejected or expired, nothing selected): settle any call-bound agent
+        # first so the engine sees it READY and can choose to re-run it.
+        await self._wake_call_bound_agents(mission.id)
         origin = await self._origin(mission.id)
         trigger = REPLAN_TRIGGER_BY_ORIGIN.get(origin, ReplanTrigger.NEW_EVIDENCE)
         refs = await self._trigger_refs(mission.id, trigger)
@@ -649,6 +663,81 @@ class MissionOrchestrator:
         async with self._database.session() as session:
             decisions = await ReplanDecisionRepository(session).list_by_mission(mission_id)
         return decisions[-1] if decisions else None
+
+    async def _wake_call_bound_agents(self, mission_id: str) -> int:
+        """Set every ``WAITING_FOR_CALL`` agent whose intent is settled back
+        to READY: a terminal call run exists, or the intent will never run
+        (blocked, rejected, expired, or not selected by scoring). The prior
+        run is marked stale; the next research pass creates the new run and
+        hands the outcome to the agent as untrusted data."""
+        async with self._database.session() as session:
+            specs = AgentSpecRepository(session)
+            waiting = [
+                a
+                for a in await specs.list_by_mission(mission_id)
+                if a.state is AgentState.WAITING_FOR_CALL
+            ]
+            if not waiting:
+                return 0
+            runs_repo = AgentRunRepository(session)
+            all_runs = await runs_repo.list_by_mission(mission_id)
+            intents = CallIntentRepository(session)
+            call_runs = CallRunRepository(session)
+            woken: list[tuple[AgentSpec, AgentRun, str]] = []
+            for spec in waiting:
+                own = [r for r in all_runs if r.agent_id == spec.id and r.call_intent_id]
+                if not own:
+                    continue
+                latest = max(own, key=lambda r: (r.started_at or r.completed_at or utcnow(), r.id))
+                assert latest.call_intent_id is not None
+                intent = await intents.get(latest.call_intent_id)
+                if intent is None:
+                    reason = "call was not authorized: the intent no longer exists"
+                elif any(
+                    r.status not in NON_TERMINAL_STATUSES
+                    for r in await call_runs.list_by_intent(intent.id)
+                ):
+                    reason = "call result received"
+                elif intent.authorization_state in NEVER_RUNS_STATES:
+                    reason = f"call was not authorized: {intent.authorization_state.value}"
+                elif (
+                    intent.authorization_state is CallAuthorizationState.NOT_REQUESTED
+                    and intent.rejection_reason
+                ):
+                    reason = f"call was not selected: {intent.rejection_reason}"
+                else:
+                    continue  # still pending or in progress
+                now = utcnow()
+                spec = await specs.update(
+                    spec.model_copy(
+                        update={
+                            "state": AgentState.READY,
+                            "state_reason": reason,
+                            "updated_at": now,
+                        }
+                    )
+                )
+                if not latest.stale:
+                    latest = await runs_repo.update(
+                        latest.model_copy(update={"stale": True, "stale_reason": reason})
+                    )
+                woken.append((spec, latest, reason))
+        for spec, run, reason in woken:
+            await self._emitter.emit(
+                ActivityEvent(
+                    mission_id=mission_id,
+                    event_type=ActivityEventType.AGENT_STATUS_CHANGED,
+                    summary=f"{spec.name} is READY: {reason}",
+                    agent_id=spec.id,
+                    payload={
+                        "run_id": run.id,
+                        "status": AgentState.READY.value,
+                        "reason": reason,
+                        "call_intent_id": run.call_intent_id,
+                    },
+                )
+            )
+        return len(woken)
 
     async def _refresh_gaps(self, mission: Mission) -> tuple[int, int]:
         snapshot = await self._snapshot(mission.id)

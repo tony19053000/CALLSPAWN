@@ -8,6 +8,14 @@ persisted on both ``AgentRun`` and ``AgentSpec`` and emitted as a concise
 activity event. The runner never spawns: ``orchestrator.request_agent``
 only records an ``AgentRequest``. Only the Orchestrator stops agents,
 through :meth:`AgentRunner.stop_agent`.
+
+An agent that requested a call pauses in ``WAITING_FOR_CALL``; the
+Orchestrator wakes it (sets the spec READY) once the intent has a terminal
+call run or will never run. On the next run the runner adds the outcome of
+that intent to the agent's base inputs as untrusted data — structured
+result, summary, ``is_simulated`` and the evidence claim ids, never the
+number. An agent may pause on a call at most ``AGENT_MAX_CALL_WAITS`` times;
+a further request fails the agent with a plain reason instead of looping.
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from callswarm.agents.output_schema import SchemaError, validate_output, validate_schema
 from callswarm.agents.tools import Tool, ToolArgumentError, ToolContext, describe_tools
+from callswarm.calls.provider import NON_TERMINAL_STATUSES
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
 from callswarm.llm import LLMProvider
@@ -33,16 +42,35 @@ from callswarm.models import (
     AgentRun,
     AgentSpec,
     AgentState,
+    CallAuthorizationState,
+    CallIntent,
+    CallRun,
     Mission,
     utcnow,
 )
 from callswarm.orchestrator.graph import build_graph
-from callswarm.persistence import AgentRunRepository, AgentSpecRepository, Database
-from callswarm.sanitize import Sanitizer
+from callswarm.persistence import (
+    AgentRunRepository,
+    AgentSpecRepository,
+    CallIntentRepository,
+    CallRunRepository,
+    Database,
+    EvidenceClaimRepository,
+)
+from callswarm.sanitize import Sanitizer, mask_phones
 
 logger = logging.getLogger(__name__)
 
 CALL_INTENT_TOOL = "calls.request_intent"
+CALL_RESULT_INPUT = "call result for intent {intent_id}"
+# Intent states after which no call will ever be placed for it.
+NEVER_RUNS_STATES: frozenset[CallAuthorizationState] = frozenset(
+    {
+        CallAuthorizationState.BLOCKED,
+        CallAuthorizationState.REJECTED,
+        CallAuthorizationState.EXPIRED,
+    }
+)
 
 TERMINAL_RUN_STATES: frozenset[AgentState] = frozenset(
     {AgentState.COMPLETE, AgentState.FAILED, AgentState.STOPPED, AgentState.BLOCKED}
@@ -131,6 +159,47 @@ class SwarmResult:
 
     def by_state(self, state: AgentState) -> list[AgentRun]:
         return [r for r in self.runs.values() if r.status is state]
+
+
+def _mask_values(value: Any) -> Any:
+    """Recursively mask anything phone-shaped in string values of a result."""
+    if isinstance(value, str):
+        return mask_phones(value)
+    if isinstance(value, list):
+        return [_mask_values(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _mask_values(v) for k, v in value.items()}
+    return value
+
+
+def call_outcome_for_model(
+    intent: CallIntent, run: CallRun | None, claim_ids: list[str]
+) -> dict[str, Any]:
+    """The outcome of a requested call as data for the requesting agent.
+
+    Carries what was said (structured result, masked summary), whether it
+    was simulated, and the claim ids it produced — or, when the intent will
+    never run, the authorization state and reason. Never the number."""
+    outcome: dict[str, Any] = {
+        "call_intent_id": intent.id,
+        "purpose": intent.purpose,
+        "authorization_state": intent.authorization_state.value,
+        "result": None,
+    }
+    if run is not None:
+        outcome["result"] = {
+            "status": run.status.value,
+            "task_completed": run.task_completed,
+            "structured_result": _mask_values(run.structured_result),
+            "summary": mask_phones(run.summary),
+            "evidence": [mask_phones(e) for e in run.evidence],
+            "is_simulated": run.is_simulated,
+            "evidence_claim_ids": list(claim_ids),
+            "failure_code": run.failure_code,
+        }
+    else:
+        outcome["rejection_reason"] = intent.rejection_reason
+    return outcome
 
 
 class AgentRunner:
@@ -336,7 +405,11 @@ class AgentRunner:
 
     # --- single agent ----------------------------------------------------------------------
     def _base_inputs(
-        self, spec: AgentSpec, mission: Mission, upstream: dict[str, dict[str, Any]]
+        self,
+        spec: AgentSpec,
+        mission: Mission,
+        upstream: dict[str, dict[str, Any]],
+        call_outcomes: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, str]:
         inputs: dict[str, str] = {
             "mission": json.dumps(_mission_for_model(mission), ensure_ascii=False, sort_keys=True)
@@ -345,7 +418,61 @@ class AgentRunner:
             inputs[f"upstream artifact from {name}"] = json.dumps(
                 artifact, ensure_ascii=False, sort_keys=True
             )
+        for intent_id, outcome in (call_outcomes or {}).items():
+            inputs[CALL_RESULT_INPUT.format(intent_id=intent_id)] = json.dumps(
+                outcome, ensure_ascii=False, sort_keys=True
+            )
         return inputs
+
+    async def _prior_call_waits(self, state: _RunState) -> list[AgentRun]:
+        """Earlier runs of this agent that paused on a requested call, oldest first."""
+        async with self._database.session() as session:
+            runs = await AgentRunRepository(session, self._sanitizer).list_by_mission(
+                state.spec.mission_id
+            )
+        waits = [
+            r
+            for r in runs
+            if r.agent_id == state.spec.id and r.id != state.run.id and r.call_intent_id
+        ]
+        waits.sort(key=lambda r: (r.started_at or r.completed_at or utcnow(), r.id))
+        return waits
+
+    async def _call_outcomes(self, waits: list[AgentRun]) -> dict[str, dict[str, Any]]:
+        """Outcomes of the intents this agent waited on that are settled: a
+        terminal call run, or an authorization state under which no call
+        will ever be placed. Intents still open are omitted."""
+        outcomes: dict[str, dict[str, Any]] = {}
+        async with self._database.session() as session:
+            intents = CallIntentRepository(session)
+            runs = CallRunRepository(session)
+            claims = EvidenceClaimRepository(session)
+            for wait in waits:
+                assert wait.call_intent_id is not None
+                if wait.call_intent_id in outcomes:
+                    continue
+                intent = await intents.get(wait.call_intent_id)
+                if intent is None:
+                    continue
+                terminal = [
+                    r
+                    for r in await runs.list_by_intent(intent.id)
+                    if r.status not in NON_TERMINAL_STATUSES
+                ]
+                if terminal:
+                    run = max(terminal, key=lambda r: (r.completed_at or r.created_at, r.id))
+                    claim_ids = [
+                        c.id
+                        for c in await claims.list_by_mission(intent.mission_id)
+                        if c.source_reference.split(";", 1)[0] == f"call_run:{run.id}"
+                    ]
+                    outcomes[intent.id] = call_outcome_for_model(intent, run, claim_ids)
+                elif intent.authorization_state in NEVER_RUNS_STATES or (
+                    intent.authorization_state is CallAuthorizationState.NOT_REQUESTED
+                    and intent.rejection_reason
+                ):
+                    outcomes[intent.id] = call_outcome_for_model(intent, None, [])
+        return outcomes
 
     async def _execute(
         self, state: _RunState, mission: Mission, upstream: dict[str, dict[str, Any]]
@@ -360,7 +487,10 @@ class AgentRunner:
             return
         await self._transition(state, AgentState.WORKING, "started")
         instruction = build_role_instruction(spec, self._tools)
-        base_inputs = self._base_inputs(spec, mission, upstream)
+        waits = await self._prior_call_waits(state)
+        base_inputs = self._base_inputs(
+            spec, mission, upstream, call_outcomes=await self._call_outcomes(waits)
+        )
         context = ToolContext(
             mission_id=spec.mission_id,
             agent=spec,
@@ -389,6 +519,19 @@ class AgentRunner:
             for call in turn.tool_calls:
                 if call.tool not in spec.allowed_tools:
                     raise ToolNotPermitted(spec.name, call.tool)
+                if call.tool == CALL_INTENT_TOOL and (
+                    len(waits) >= self._settings.agent_max_call_waits
+                ):
+                    # No intent is recorded: the agent already paused on the
+                    # maximum number of calls and would otherwise loop.
+                    await self._transition(
+                        state,
+                        AgentState.FAILED,
+                        f"requested another call after waiting on {len(waits)} call(s); the "
+                        f"limit is {self._settings.agent_max_call_waits}",
+                        error="call wait limit exceeded",
+                    )
+                    return
                 result = await self._call_tool(call, context)
                 tool_results.append({"tool": call.tool, "result": result})
                 if call.tool == CALL_INTENT_TOOL and "call_intent_id" in result:

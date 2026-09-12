@@ -23,6 +23,14 @@ Loop guard: at most ``REPLAN_MAX_PER_MISSION`` decisions per mission and no
 more than ``REPLAN_MAX_CONSECUTIVE_SAME`` consecutive decisions with the same
 action on the same target; either forces ``PROCEED_TO_OPTIMIZATION`` with a
 recorded reason. Nothing in this module names a domain.
+
+Specialists cannot spawn: ``orchestrator.request_agent`` only records an
+``AgentRequest``. Open requests are part of the engine's inputs; a
+``CREATE_SPECIALIST`` proposal may name one (``agent_request_id``), which is
+marked ACCEPTED with the created agent or REJECTED with the factory's
+reason. Whatever is still PENDING when the round ends with
+``PROCEED_TO_OPTIMIZATION`` is REJECTED, so no request outlives the
+decision it was meant to inform.
 """
 
 from __future__ import annotations
@@ -43,6 +51,8 @@ from callswarm.llm import AgentOutputInvalid, LLMProvider
 from callswarm.models import (
     ActivityEvent,
     ActivityEventType,
+    AgentRequest,
+    AgentRequestStatus,
     AgentRun,
     AgentSpec,
     AgentState,
@@ -61,6 +71,7 @@ from callswarm.models import (
 )
 from callswarm.orchestrator.state_machine import MissionStateMachine
 from callswarm.persistence import (
+    AgentRequestRepository,
     AgentRunRepository,
     AgentSpecRepository,
     Database,
@@ -93,6 +104,8 @@ TARGET_STATE: dict[ReplanAction, MissionStatus] = {
 MAX_ROUNDS = 5
 MAX_CLAIMS_FOR_MODEL = 40
 MAX_DECISIONS_FOR_MODEL = 6
+MAX_AGENT_REQUESTS_FOR_MODEL = 10
+PROCEEDED_REASON = "mission proceeded to optimization"
 
 REPLAN_INSTRUCTION = """You are the Main Orchestrator deciding how a mission reacts to a trigger.
 Choose exactly ONE action from this closed list and return it as JSON:
@@ -102,7 +115,8 @@ Choose exactly ONE action from this closed list and return it as JSON:
   specialist (a full spec with name, role, objective, why_needed, owns, required_inputs,
   allowed_tools from the permitted list, expected_output_schema as a JSON-schema object
   with additionalProperties false, does_not_control, stop_conditions, risk_level,
-  strategy_title). Optional: strategy_id if it serves an existing strategy.
+  strategy_title). Optional: strategy_id if it serves an existing strategy;
+  agent_request_id when the specialist answers one of the open agent requests.
 - STOP_AGENT: an agent's work is obsolete or its strategy impossible; set agent_id and
   reason.
 - PRUNE_STRATEGY: the evidence no longer supports a strategy; set strategy_id and reason.
@@ -142,6 +156,9 @@ class ReplanProposal(BaseModel):
     queries: list[str] = Field(default_factory=list)
     gap_ids: list[str] = Field(default_factory=list)
     specialist: AgentSpecProposal | None = None
+    agent_request_id: str | None = Field(
+        default=None, description="The open AgentRequest a CREATE_SPECIALIST answers"
+    )
 
 
 class ReplanNotReadyError(ValueError):
@@ -162,6 +179,11 @@ class _Context:
     claims: list[EvidenceClaim]
     decisions: list[ReplanDecision]
     plan_options: list[PlanOption]
+    agent_requests: list[AgentRequest]
+
+    @property
+    def open_requests(self) -> list[AgentRequest]:
+        return [r for r in self.agent_requests if r.status is AgentRequestStatus.PENDING]
 
 
 @dataclass
@@ -207,6 +229,7 @@ class ReplanEngine:
             claims = await EvidenceClaimRepository(session).list_by_mission(mission_id)
             decisions = await ReplanDecisionRepository(session).list_by_mission(mission_id)
             plans = await PlanOptionRepository(session).list_by_mission(mission_id)
+            requests = await AgentRequestRepository(session).list_by_mission(mission_id)
         latest: dict[str, AgentRun] = {}
         for run in runs:
             current = latest.get(run.agent_id)
@@ -214,10 +237,14 @@ class ReplanEngine:
                 latest[run.agent_id] = run
         ref_set = set(refs)
         relevant = [c for c in claims if c.id in ref_set] or claims[-MAX_CLAIMS_FOR_MODEL:]
-        return _Context(mission, agents, latest, strategies, gaps, relevant, decisions, plans)
+        requests.sort(key=lambda r: (r.created_at, r.id))
+        return _Context(
+            mission, agents, latest, strategies, gaps, relevant, decisions, plans, requests
+        )
 
     def _inputs(self, ctx: _Context, trigger: ReplanTrigger, refs: Sequence[str]) -> dict[str, str]:
         spec = ctx.mission.spec
+        names = {a.id: a.name for a in ctx.agents}
         mission_data = {
             "goal": ctx.mission.user_goal,
             "summary": spec.summary if spec else "",
@@ -286,6 +313,19 @@ class ReplanEngine:
                 ],
                 ensure_ascii=False,
             ),
+            "open_agent_requests": json.dumps(
+                [
+                    {
+                        "id": r.id,
+                        "requesting_agent": names.get(r.requesting_agent_id, r.requesting_agent_id),
+                        "proposed_role": r.proposed_role,
+                        "justification": r.justification,
+                        "required_inputs": r.required_inputs,
+                    }
+                    for r in ctx.open_requests[-MAX_AGENT_REQUESTS_FOR_MODEL:]
+                ],
+                ensure_ascii=False,
+            ),
             "permitted_tools": json.dumps(sorted(ALLOWED_TOOLS)),
         }
 
@@ -333,7 +373,16 @@ class ReplanEngine:
                 raise ProposalInvalidError("CREATE_SPECIALIST requires a specialist spec")
             if proposal.strategy_id is not None:
                 self._strategy(strategies, proposal.strategy_id)
-            return _Validated(action, None, {"strategy_id": proposal.strategy_id})
+            details: dict[str, Any] = {"strategy_id": proposal.strategy_id}
+            if proposal.agent_request_id is not None:
+                open_ids = {r.id for r in ctx.open_requests}
+                if proposal.agent_request_id not in open_ids:
+                    raise ProposalInvalidError(
+                        f"agent_request_id {proposal.agent_request_id!r} is not an open agent "
+                        "request of this mission"
+                    )
+                details["agent_request_id"] = proposal.agent_request_id
+            return _Validated(action, None, details)
         if action is ReplanAction.RESEARCH_PASS:
             queries = [q.strip() for q in proposal.queries if q.strip()]
             if not queries:
@@ -561,7 +610,15 @@ class ReplanEngine:
         trigger = f"replan:{decision.id}:{action.value}"
         if action is ReplanAction.PROCEED_TO_OPTIMIZATION:
             await self._machine.propose_transition(mission, TARGET_STATE[action], trigger)
-            return "mission moved to OPTIMIZATION_RUNNING"
+            closed = 0
+            for request in ctx.open_requests:
+                await self._settle_request(
+                    ctx, request, AgentRequestStatus.REJECTED, PROCEEDED_REASON
+                )
+                closed += 1
+            return "mission moved to OPTIMIZATION_RUNNING" + (
+                f"; {closed} open agent request(s) rejected" if closed else ""
+            )
         outcome = await self._execute_change(ctx, decision, specialist)
         # Every applied non-PROCEED action changes the basis plan options were
         # derived from, so they are stale — only once the action succeeded.
@@ -615,8 +672,17 @@ class ReplanEngine:
             created = await self._factory.add_specialist(
                 spec, surviving, specialist, reason=f"replan: {decision.rationale[:200]}"
             )
+            request = self._request_for(ctx, decision)
             if isinstance(created, Rejection):
+                if request is not None:
+                    await self._settle_request(
+                        ctx, request, AgentRequestStatus.REJECTED, created.reason
+                    )
                 raise ProposalInvalidError(f"specialist rejected: {created.reason}")
+            if request is not None:
+                await self._settle_request(
+                    ctx, request, AgentRequestStatus.ACCEPTED, f"specialist created: {created.id}"
+                )
             if decision.details.get("strategy_id") and created.strategy_id is None:
                 created = created.model_copy(
                     update={"strategy_id": decision.details["strategy_id"]}
@@ -643,6 +709,37 @@ class ReplanEngine:
                 f"CALL_SELECTION_RUNNING"
             )
         raise AssertionError(f"unhandled action {action}")
+
+    @staticmethod
+    def _request_for(ctx: _Context, decision: ReplanDecision) -> AgentRequest | None:
+        request_id = decision.details.get("agent_request_id")
+        if not request_id:
+            return None
+        return next((r for r in ctx.open_requests if r.id == request_id), None)
+
+    async def _settle_request(
+        self, ctx: _Context, request: AgentRequest, status: AgentRequestStatus, reason: str
+    ) -> AgentRequest:
+        """Persist one status change on an ``AgentRequest`` and emit one event."""
+        async with self._database.session() as session:
+            settled = await AgentRequestRepository(session).update(
+                request.model_copy(update={"status": status, "decision_reason": reason})
+            )
+        names = {a.id: a.name for a in ctx.agents}
+        requester = names.get(request.requesting_agent_id, "a specialist")
+        await self._emitter.emit(
+            ActivityEvent(
+                mission_id=ctx.mission.id,
+                event_type=ActivityEventType.AGENT_REQUEST,
+                summary=(
+                    f"{requester}'s request for a {request.proposed_role} specialist "
+                    f"{status.value.lower()}: {reason}"
+                ),
+                agent_id=request.requesting_agent_id,
+                payload={"request_id": request.id, "status": status.value, "reason": reason},
+            )
+        )
+        return settled
 
     async def _stale_plans(self, ctx: _Context, reason: str) -> int:
         count = 0

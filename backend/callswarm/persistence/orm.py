@@ -227,6 +227,7 @@ class CallIntentRow(Base):
     result_schema: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     recipient_result_schema: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requesting_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     pattern_progress: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
