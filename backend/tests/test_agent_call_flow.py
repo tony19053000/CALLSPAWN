@@ -157,6 +157,7 @@ CALL_RESULT = {
     "quoted_price_status": "quoted",
     "quoted_price": 101,
     "remark": "Confirmed for the requested date.",
+    "contact_again": "unknown",
 }
 
 

@@ -29,10 +29,10 @@ from callswarm.calls.calle import (
     CalleProvider,
     CallPollTimeout,
     build_create_request,
-    build_task_text,
     encode_request,
     task_to_run,
 )
+from callswarm.calls.disclosure import build_task_text
 from callswarm.calls.gates import CallGate
 from callswarm.calls.provider import (
     AuthorizedPlan,
@@ -44,6 +44,7 @@ from callswarm.calls.provider import (
     RecipientNotAllowed,
     idempotency_key,
 )
+from callswarm.calls.schema import with_contact_again
 from callswarm.calls.service import CallService, select_call_provider
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
@@ -73,7 +74,7 @@ from callswarm.persistence import (
 from callswarm.sanitize import Sanitizer
 from tests.conftest import TEST_PHONE, TEST_PHONE_2, daytime_region, make_intent, persist_intent
 from tests.test_calls_gates import approval_in
-from tests.test_calls_provider import GOOD_SCHEMA, approved
+from tests.test_calls_provider import GOOD_SCHEMA, NOT_ASKED, approved
 
 API_KEY = "test-calle-key-not-real"
 CREATED_AT = "2026-06-01T17:00:00Z"
@@ -94,7 +95,7 @@ class MockCalle:
         self.create_faults: deque[Any] = deque()
         self.status_sequence: deque[str] = deque()
         self.initial_status = "completed"
-        self.structured_result: dict[str, Any] | None = {"answer_status": "yes"}
+        self.structured_result: dict[str, Any] | None = {"answer_status": "yes", **NOT_ASKED}
         self.recipient_results: list[dict[str, Any] | None] | None = None
         self.counter = 0
 
@@ -430,7 +431,7 @@ async def test_create_request_matches_the_spec(env: Env) -> None:
     assert run.is_simulated is False
     assert run.calle_call_id == "call_001"
     assert run.status is CallStatus.COMPLETED
-    assert run.structured_result == {"answer_status": "yes"}
+    assert run.structured_result == {"answer_status": "yes", **NOT_ASKED}
     assert run.mission_id == mission.id and run.call_intent_id == intent.id
 
 
@@ -455,7 +456,7 @@ def _task(**overrides: Any) -> dict[str, Any]:
         "status": "completed",
         "task": "t",
         "recipients": [],
-        "structured_result": {"answer_status": "no"},
+        "structured_result": {"answer_status": "no", **NOT_ASKED},
         "summary": "s",
         "task_completed": True,
         "completion_confidence": {"score": 0.5, "label": "medium"},
@@ -519,7 +520,10 @@ def test_missing_correlation_metadata_is_not_ours() -> None:
 
 
 async def test_per_recipient_results_are_mapped_and_masked(env: Env) -> None:
-    env.mock.recipient_results = [{"can_attend": "yes"}, {"can_attend": "no"}]
+    env.mock.recipient_results = [
+        {"can_attend": "yes", **NOT_ASKED},
+        {"can_attend": "no", **NOT_ASKED},
+    ]
     mission = await env.mission()
     intent = make_intent(mission.id, entity_id="ent-a")
     intent = intent.model_copy(
@@ -528,18 +532,20 @@ async def test_per_recipient_results_are_mapped_and_masked(env: Env) -> None:
                 CallRecipient(phone_e164=TEST_PHONE, region=daytime_region(), entity_id="ent-a"),
                 CallRecipient(phone_e164=TEST_PHONE_2, region=daytime_region(), entity_id="ent-b"),
             ],
-            "recipient_result_schema": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["can_attend"],
-                "properties": {
-                    "can_attend": {
-                        "type": "string",
-                        "enum": ["yes", "no", "unknown"],
-                        "description": "d",
-                    }
-                },
-            },
+            "recipient_result_schema": with_contact_again(
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["can_attend"],
+                    "properties": {
+                        "can_attend": {
+                            "type": "string",
+                            "enum": ["yes", "no", "unknown"],
+                            "description": "d",
+                        }
+                    },
+                }
+            ),
         }
     )
     intent = await persist_intent(env.database, intent)
@@ -552,8 +558,8 @@ async def test_per_recipient_results_are_mapped_and_masked(env: Env) -> None:
     assert "recipient_result_schema" in body
     assert [r.recipient_ref for r in run.recipient_results] == ["ent-a", "ent-b"]
     assert [r.structured_result for r in run.recipient_results] == [
-        {"can_attend": "yes"},
-        {"can_attend": "no"},
+        {"can_attend": "yes", **NOT_ASKED},
+        {"can_attend": "no", **NOT_ASKED},
     ]
     assert all(r.status is RecipientStatus.COMPLETED for r in run.recipient_results)
     assert all(TEST_PHONE not in r.phone_masked for r in run.recipient_results)
@@ -586,7 +592,8 @@ async def test_events_follow_next_cursor(env: Env) -> None:
     assert cursors == [None, "1", "2"]
     assert all(TEST_PHONE not in e.data["message"] for e in everything)
     result = await env.provider.get_result(run.calle_call_id)
-    assert result.is_simulated is False and result.structured_result == {"answer_status": "yes"}
+    assert result.is_simulated is False
+    assert result.structured_result == {"answer_status": "yes", **NOT_ASKED}
 
 
 # --- errors -----------------------------------------------------------------------------
@@ -747,7 +754,7 @@ async def test_null_structured_result_is_an_explicit_outcome(env: Env) -> None:
 
 
 async def test_schema_invalid_result_is_not_turned_into_claims(env: Env) -> None:
-    env.mock.structured_result = {"answer_status": "maybe"}
+    env.mock.structured_result = {"answer_status": "maybe", **NOT_ASKED}
     mission = await env.mission()
     intent = await persist_intent(env.database, make_intent(mission.id, result_schema=GOOD_SCHEMA))
     await approved(env.database, intent)
@@ -905,7 +912,7 @@ async def test_webhook_mode_leaves_the_mission_running_until_finalized(webhook_e
     task = e.mock.tasks["call_001"]
     task.update(
         status="completed",
-        structured_result={"answer_status": "no"},
+        structured_result={"answer_status": "no", **NOT_ASKED},
         summary="Declined.",
         task_completed=True,
         completion_confidence={"score": 0.8, "label": "high"},
@@ -942,7 +949,7 @@ async def test_concurrent_finalize_writes_one_claim_set_and_one_event_set(
     events_before = len(await e.events(mission.id))
     e.mock.tasks["call_001"].update(
         status="completed",
-        structured_result={"answer_status": "yes"},
+        structured_result={"answer_status": "yes", **NOT_ASKED},
         summary="Confirmed.",
         task_completed=True,
         completion_confidence={"score": 0.9, "label": "high"},

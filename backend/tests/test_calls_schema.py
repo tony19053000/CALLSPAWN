@@ -7,25 +7,36 @@ from typing import Any
 
 import pytest
 
+from callswarm.calls.patterns import with_status_enum
 from callswarm.calls.schema import (
     BOOLEAN_MESSAGE,
+    CONTACT_AGAIN_DESCRIPTION,
+    CONTACT_AGAIN_FIELD,
+    CONTACT_AGAIN_VALUES,
     ResultSchemaInvalid,
     compile_schema,
     generate_result_schema,
     result_schema_errors,
     validate_result_against_schema,
     validate_result_schema,
+    with_contact_again,
 )
 from callswarm.llm import FakeLLMProvider
 from callswarm.llm.prompt import BEGIN_FENCE
 from callswarm.models import Importance, InformationGap
 from tests.conftest import make_intent
 
-# The worked example from 04_CALL_E_INTEGRATION.md, verbatim in structure.
+# The worked example from 04_CALL_E_INTEGRATION.md, verbatim in structure, plus
+# the code-added ``contact_again`` opt-out enum every result schema carries.
 WORKED_EXAMPLE: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["date_available", "quoted_price_status", "jain_option_available"],
+    "required": [
+        "date_available",
+        "quoted_price_status",
+        "jain_option_available",
+        CONTACT_AGAIN_FIELD,
+    ],
     "properties": {
         "date_available": {
             "type": "string",
@@ -65,6 +76,11 @@ WORKED_EXAMPLE: dict[str, Any] = {
             "description": (
                 "One sentence quoting what staff actually said to support the answers above."
             ),
+        },
+        CONTACT_AGAIN_FIELD: {
+            "type": "string",
+            "enum": list(CONTACT_AGAIN_VALUES),
+            "description": CONTACT_AGAIN_DESCRIPTION,
         },
     },
 }
@@ -188,9 +204,15 @@ def test_result_validation_against_schema() -> None:
         "quoted_price_status": "quoted",
         "quoted_price_inr": 1000,
         "jain_option_available": "unknown",
+        CONTACT_AGAIN_FIELD: "unknown",
     }
     assert validate_result_against_schema(ok, WORKED_EXAMPLE) == []
-    bad = {"date_available": "perhaps", "quoted_price_status": "quoted", "extra": 1}
+    bad = {
+        "date_available": "perhaps",
+        "quoted_price_status": "quoted",
+        "extra": 1,
+        CONTACT_AGAIN_FIELD: "unknown",
+    }
     errors = validate_result_against_schema(bad, WORKED_EXAMPLE)
     assert any("not one of" in e for e in errors)
     assert any("unexpected property 'extra'" in e for e in errors)
@@ -261,7 +283,7 @@ async def test_generation_compiles_and_validates_and_fences_inputs() -> None:
     intent = make_intent("m")
     schema = await generate_result_schema(intent, _gaps("m"), llm)
     validate_result_schema(schema)
-    assert schema["required"] == ["date_open", "price_status"]
+    assert schema["required"] == ["date_open", "price_status", CONTACT_AGAIN_FIELD]
     assert schema["properties"]["date_open"]["enum"] == ["yes", "no", "unknown"]
     assert schema["properties"]["price_amount"]["type"] == "number"
     recorded = llm.calls[0]
@@ -305,3 +327,75 @@ def test_list_type_and_non_string_enum_are_rejected_cleanly() -> None:
     schema["properties"]["x"] = {"type": "boolean", "enum": [True, False], "description": "d"}
     with pytest.raises(ResultSchemaInvalid, match="string types only"):
         validate_result_schema(schema)
+
+
+# --- contact_again (audit correction C-5a) ----------------------------------------
+
+
+def test_compile_adds_the_required_contact_again_enum() -> None:
+    from callswarm.calls.schema import ResultSchemaProposal
+
+    schema = compile_schema(ResultSchemaProposal.model_validate(GOOD_PROPOSAL))
+    node = schema["properties"][CONTACT_AGAIN_FIELD]
+    assert node["enum"] == ["yes", "no", "unknown"]
+    assert CONTACT_AGAIN_FIELD in schema["required"]
+    assert "not to be contacted again" in node["description"]
+    assert "do-not-call" in node["description"]
+
+
+def test_validator_rejects_a_schema_without_contact_again() -> None:
+    schema = good()
+    del schema["properties"][CONTACT_AGAIN_FIELD]
+    schema["required"].remove(CONTACT_AGAIN_FIELD)
+    with pytest.raises(ResultSchemaInvalid, match="opt-out enum"):
+        validate_result_schema(schema)
+
+
+def test_validator_rejects_a_narrowed_or_optional_contact_again() -> None:
+    narrowed = good()
+    narrowed["properties"][CONTACT_AGAIN_FIELD]["enum"] = ["yes", "unknown"]
+    with pytest.raises(ResultSchemaInvalid, match="must be a string enum of yes, no, unknown"):
+        validate_result_schema(narrowed)
+    optional = good()
+    optional["required"].remove(CONTACT_AGAIN_FIELD)
+    with pytest.raises(ResultSchemaInvalid, match="must be required"):
+        validate_result_schema(optional)
+
+
+def test_with_contact_again_is_idempotent_and_restores_the_canonical_node() -> None:
+    schema = good()
+    schema["properties"][CONTACT_AGAIN_FIELD]["enum"] = ["yes", "unknown"]
+    schema["required"].remove(CONTACT_AGAIN_FIELD)
+    fixed = with_contact_again(schema)
+    validate_result_schema(fixed)
+    assert fixed == with_contact_again(fixed)
+    assert fixed["required"].count(CONTACT_AGAIN_FIELD) == 1
+    assert with_contact_again({})["required"] == [CONTACT_AGAIN_FIELD]
+
+
+def test_model_may_not_propose_contact_again_itself() -> None:
+    from callswarm.calls.schema import ResultSchemaProposal, _proposal_errors
+
+    proposal = ResultSchemaProposal.model_validate(
+        {
+            "fields": [
+                {
+                    "name": CONTACT_AGAIN_FIELD,
+                    "kind": "enum",
+                    "enum_values": ["yes", "unknown"],
+                    "description": "x",
+                    "required": False,
+                }
+            ]
+        }
+    )
+    assert any("added by code" in e for e in _proposal_errors(proposal))
+
+
+def test_with_status_enum_handlers_still_validate() -> None:
+    from_scratch = with_status_enum({}, "clarification_status", ["clarified", "unknown"], "d")
+    validate_result_schema(from_scratch)
+    assert set(from_scratch["required"]) == {"clarification_status", CONTACT_AGAIN_FIELD}
+    extended = with_status_enum(good(), "counter_offer", ["improved", "unknown"], "d")
+    validate_result_schema(extended)
+    assert extended["properties"][CONTACT_AGAIN_FIELD]["enum"] == list(CONTACT_AGAIN_VALUES)

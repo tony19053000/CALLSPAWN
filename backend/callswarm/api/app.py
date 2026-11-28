@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from callswarm import __version__
-from callswarm.api import approvals, events, evidence, health, missions, webhooks
+from callswarm.api import approvals, events, evidence, health, missions, suppression, webhooks
 from callswarm.api.deps import build_call_service, build_orchestrator
 from callswarm.api.sanitizer_middleware import SanitizingJSONMiddleware
 from callswarm.approvals import ApprovalService
@@ -140,6 +140,7 @@ def create_app(
     app.include_router(events.router)
     app.include_router(approvals.router)
     app.include_router(evidence.router)
+    app.include_router(suppression.router)
     app.include_router(webhooks.router)
     return app
 

@@ -24,6 +24,7 @@ from callswarm.calls.provider import (
     IntentAlreadyExecuted,
     idempotency_key,
 )
+from callswarm.calls.schema import with_contact_again
 from callswarm.calls.service import CallService, claims_from_run, select_call_provider
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
@@ -51,19 +52,28 @@ from callswarm.persistence import (
 )
 from tests.conftest import TEST_PHONE, make_intent, persist_intent
 
-GOOD_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["answer_status"],
-    "properties": {
-        "answer_status": {
-            "type": "string",
-            "enum": ["yes", "no", "unknown"],
-            "description": "Whether the recipient confirmed the question.",
+# Every result schema carries the code-added ``contact_again`` opt-out enum.
+GOOD_SCHEMA: dict[str, Any] = with_contact_again(
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["answer_status"],
+        "properties": {
+            "answer_status": {
+                "type": "string",
+                "enum": ["yes", "no", "unknown"],
+                "description": "Whether the recipient confirmed the question.",
+            },
+            "quoted_amount": {"type": "number", "description": "Amount stated, if any."},
         },
-        "quoted_amount": {"type": "number", "description": "Amount stated, if any."},
-    },
-}
+    }
+)
+NOT_ASKED = {"contact_again": "unknown"}
+
+
+def answered(status: str, **extra: Any) -> dict[str, Any]:
+    """A GOOD_SCHEMA result with the opt-out field left at unknown."""
+    return {"answer_status": status, **extra, **NOT_ASKED}
 
 
 async def approved(database: Database, intent: CallIntent) -> Approval:
@@ -168,7 +178,9 @@ async def test_fake_execute_makes_no_sockets_and_is_simulated(
     intent = await persist_intent(database, make_intent(call_mission.id, result_schema=GOOD_SCHEMA))
     approval = await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes"}, summary="They said yes.")
+        FakeScript(
+            structured_result={"answer_status": "yes", **NOT_ASKED}, summary="They said yes."
+        )
     )
     plan = await fake_provider.plan_call(intent)
     authorized = await fake_provider.authorize(plan, approval)
@@ -176,7 +188,7 @@ async def test_fake_execute_makes_no_sockets_and_is_simulated(
     assert created == []
     assert run.is_simulated is True
     assert run.status is CallStatus.COMPLETED
-    assert run.structured_result == {"answer_status": "yes"}
+    assert run.structured_result == {"answer_status": "yes", **NOT_ASKED}
     assert run.summary.startswith("[SIMULATED]")
     assert TEST_PHONE not in run.recipient_masked
     assert run.calle_call_id is not None
@@ -190,7 +202,10 @@ async def test_fake_execute_makes_no_sockets_and_is_simulated(
     assert [e.data["status"] for e in rest.events] == ["completed"]
     assert (await fake_provider.get_status(run.calle_call_id)).status is CallStatus.COMPLETED
     result = await fake_provider.get_result(run.calle_call_id)
-    assert result.is_simulated is True and result.structured_result == {"answer_status": "yes"}
+    assert result.is_simulated is True and result.structured_result == {
+        "answer_status": "yes",
+        **NOT_ASKED,
+    }
 
 
 async def test_every_fake_claim_is_simulated_and_propagates_to_plan_option(
@@ -200,7 +215,7 @@ async def test_every_fake_claim_is_simulated_and_propagates_to_plan_option(
     approval = await approved(database, intent)
     fake_provider.script(
         FakeScript(
-            structured_result={"answer_status": "no", "quoted_amount": 12.5},
+            structured_result={"answer_status": "no", "quoted_amount": 12.5, **NOT_ASKED},
             summary="Declined.",
             evidence=["They said no."],
         )
@@ -277,7 +292,7 @@ async def test_schema_invalid_result_becomes_none_like_the_real_provider(
 ) -> None:
     intent = await persist_intent(database, make_intent(call_mission.id, result_schema=GOOD_SCHEMA))
     approval = await approved(database, intent)
-    fake_provider.script(FakeScript(structured_result={"answer_status": "maybe"}))
+    fake_provider.script(FakeScript(structured_result={"answer_status": "maybe", **NOT_ASKED}))
     run = await fake_provider.execute(
         await fake_provider.authorize(await fake_provider.plan_call(intent), approval)
     )
@@ -289,14 +304,16 @@ async def test_per_intent_scripts_take_precedence_over_fifo(
 ) -> None:
     a = await persist_intent(database, make_intent(call_mission.id, result_schema=GOOD_SCHEMA))
     b = await persist_intent(database, make_intent(call_mission.id, result_schema=GOOD_SCHEMA))
-    fake_provider.script(FakeScript(structured_result={"answer_status": "no"}))  # fifo
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}), intent_id=b.id)
+    fake_provider.script(FakeScript(structured_result={"answer_status": "no", **NOT_ASKED}))
+    fake_provider.script(
+        FakeScript(structured_result={"answer_status": "yes", **NOT_ASKED}), intent_id=b.id
+    )
     for intent, expected in ((b, "yes"), (a, "no")):
         approval = await approved(database, intent)
         run = await fake_provider.execute(
             await fake_provider.authorize(await fake_provider.plan_call(intent), approval)
         )
-        assert run.structured_result == {"answer_status": expected}
+        assert run.structured_result == {"answer_status": expected, **NOT_ASKED}
 
 
 # --- idempotency, reconcile, cancel_local ----------------------------------------------

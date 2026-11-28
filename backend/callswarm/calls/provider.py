@@ -38,8 +38,9 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, Protocol, final, runtime_checkable
 
-from pydantic import Field
+from pydantic import Field, computed_field
 
+from callswarm.calls.disclosure import discloses_ai
 from callswarm.config.settings import Settings
 from callswarm.models import (
     Approval,
@@ -110,6 +111,10 @@ class RecipientSuppressed(CallProviderError):
     """The recipient is on the do-not-contact list."""
 
 
+class DisclosureMissing(CallProviderError):
+    """The plan's task text does not open with the code-owned AI disclosure."""
+
+
 class IntentAlreadyExecuted(CallProviderError):
     """``cancel_local`` was asked to cancel an intent that already produced a run."""
 
@@ -121,6 +126,7 @@ GATE_ERRORS: tuple[type[CallProviderError], ...] = (
     CallBudgetExceeded,
     QuietHours,
     RecipientSuppressed,
+    DisclosureMissing,
 )
 
 
@@ -160,6 +166,14 @@ class CallPlan(DomainModel):
     idempotency_key: str = Field(min_length=1, max_length=IDEMPOTENCY_KEY_MAX_LENGTH)
     estimated_cost_units: int = Field(default=1, ge=1, description="One unit per recipient")
     created_at: datetime = Field(default_factory=utcnow)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def discloses_ai(self) -> bool:
+        """Derived from ``task`` by code, never supplied: True only when the
+        task opens with the code-owned AI disclosure (``calls/disclosure.py``).
+        The final call gate refuses a plan where this is False."""
+        return discloses_ai(self.task)
 
 
 class AuthorizedPlan(DomainModel):
@@ -225,6 +239,7 @@ class CallGateProtocol(Protocol):
         now: datetime | None = None,
         *,
         simulated: bool,
+        plan: CallPlan | None = None,
     ) -> None: ...
 
 
@@ -296,7 +311,12 @@ class GatedCallProvider(ABC):
     async def execute(self, plan: AuthorizedPlan) -> CallRun:
         intent, approval, mission = await self._load_for_gate(plan)
         await self._gate.check(
-            intent, approval, self._settings, mission, simulated=self.is_simulated
+            intent,
+            approval,
+            self._settings,
+            mission,
+            simulated=self.is_simulated,
+            plan=plan.plan,
         )
         return await self._execute_authorized(plan, intent)
 

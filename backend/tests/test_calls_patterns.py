@@ -62,7 +62,7 @@ from callswarm.persistence import (
     ScheduledJobRepository,
 )
 from tests.conftest import TEST_PHONE, TEST_PHONE_2, daytime_region, make_intent, persist_intent
-from tests.test_calls_provider import GOOD_SCHEMA, approved
+from tests.test_calls_provider import GOOD_SCHEMA, NOT_ASKED, answered, approved
 
 ESCALATION_PHONE = "+15550000789"
 
@@ -168,7 +168,7 @@ async def test_one_shot_dials_once_through_the_service(
     mission = await mission_with(database)
     intent = await intent_for(database, mission, CallPattern.ONE_SHOT)
     await approved(database, intent)
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}))
+    fake_provider.script(FakeScript(structured_result=answered("yes")))
     outcome = await runner.run(intent)
     assert outcome.status == "completed" and outcome.pattern is CallPattern.ONE_SHOT
     assert outcome.dialed and len(outcome.results) == 1
@@ -201,7 +201,7 @@ async def test_fan_out_is_one_create_with_a_recipient_schema(
         database, mission, CallPattern.FAN_OUT, phones=(TEST_PHONE, TEST_PHONE_2)
     )
     await approved(database, intent)
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}))
+    fake_provider.script(FakeScript(structured_result=answered("yes")))
     outcome = await runner.run(intent)
     assert outcome.status == "completed"
     assert len(outcome.results) == 1, "one create, several recipients"
@@ -232,10 +232,12 @@ async def test_cascade_stops_at_the_first_pass(
     )
     await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "no"}), intent_id=f"{intent.id}-step1"
+        FakeScript(structured_result=answered("no")),
+        intent_id=f"{intent.id}-step1",
     )
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes"}), intent_id=f"{intent.id}-step2"
+        FakeScript(structured_result=answered("yes")),
+        intent_id=f"{intent.id}-step2",
     )
     condition = PassCondition(field="answer_status", accepted_values=["yes"])
     outcome = await runner.run(intent, PatternOptions(pass_condition=condition))
@@ -257,7 +259,8 @@ async def test_cascade_stops_at_the_first_pass(
     )
     await approved(database, second)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes"}), intent_id=f"{second.id}-step1"
+        FakeScript(structured_result=answered("yes")),
+        intent_id=f"{second.id}-step1",
     )
     outcome = await runner.run(second, PatternOptions(pass_condition=condition))
     assert [s.status for s in outcome.steps] == ["passed"]
@@ -303,10 +306,12 @@ async def test_cascade_rerun_after_pending_resumes_with_the_existing_child(
 
     monkeypatch.setattr(runner.service, "execute_call", real_execute)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "no"}), intent_id=f"{intent.id}-step1"
+        FakeScript(structured_result=answered("no")),
+        intent_id=f"{intent.id}-step1",
     )
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes"}), intent_id=f"{intent.id}-step2"
+        FakeScript(structured_result=answered("yes")),
+        intent_id=f"{intent.id}-step2",
     )
     second = await runner.run(intent, PatternOptions(pass_condition=condition))
     assert second.status == "completed"
@@ -381,7 +386,7 @@ async def test_negotiation_carries_the_prior_quote_in_a_delimited_block(
     )
     await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes", COUNTER_OFFER_FIELD: "improved"})
+        FakeScript(structured_result=answered("yes", **{COUNTER_OFFER_FIELD: "improved"}))
     )
     outcome = await runner.run(intent)
     assert outcome.status == "completed" and outcome.dialed
@@ -396,7 +401,7 @@ async def test_negotiation_carries_the_prior_quote_in_a_delimited_block(
     assert COUNTER_OFFER_FIELD in schema["required"]
     assert schema["properties"][COUNTER_OFFER_FIELD]["enum"][-1] == "unknown"
     run = outcome.results[0].run
-    assert run.structured_result == {"answer_status": "yes", COUNTER_OFFER_FIELD: "improved"}
+    assert run.structured_result == answered("yes", **{COUNTER_OFFER_FIELD: "improved"})
     predicates = {c.predicate for c in outcome.results[0].claims}
     assert COUNTER_OFFER_FIELD in predicates
 
@@ -412,7 +417,7 @@ async def test_negotiation_rerun_does_not_append_a_second_context_block(
     )
     await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes", COUNTER_OFFER_FIELD: "improved"})
+        FakeScript(structured_result=answered("yes", **{COUNTER_OFFER_FIELD: "improved"}))
     )
     first = await runner.run(intent)
     assert first.status == "completed"
@@ -464,7 +469,13 @@ async def test_clarification_injects_conflicted_claims(
     intent = await intent_for(database, mission, CallPattern.CLARIFICATION, entity_id=candidate.id)
     await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes", "clarification_status": "clarified"})
+        FakeScript(
+            structured_result={
+                "answer_status": "yes",
+                "clarification_status": "clarified",
+                **NOT_ASKED,
+            }
+        )
     )
     outcome = await runner.run(intent)
     assert outcome.status == "completed"
@@ -483,7 +494,13 @@ async def test_clarification_rerun_does_not_append_a_second_context_block(
     intent = await intent_for(database, mission, CallPattern.CLARIFICATION, entity_id=candidate.id)
     await approved(database, intent)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes", "clarification_status": "clarified"})
+        FakeScript(
+            structured_result={
+                "answer_status": "yes",
+                "clarification_status": "clarified",
+                **NOT_ASKED,
+            }
+        )
     )
     first = await runner.run(intent)
     assert first.status == "completed"
@@ -511,7 +528,7 @@ async def test_verification_mismatch_marks_both_claims_conflicted(
     earlier = await prior_claim(database, mission, candidate.id, "answer_status", "no")
     intent = await intent_for(database, mission, CallPattern.VERIFICATION, entity_id=candidate.id)
     await approved(database, intent)
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}))
+    fake_provider.script(FakeScript(structured_result=answered("yes")))
     outcome = await runner.run(intent)
     assert outcome.status == "completed"
     assert earlier.id in outcome.conflicted_claim_ids and len(outcome.conflicted_claim_ids) == 2
@@ -534,7 +551,7 @@ async def test_verification_match_corroborates_and_policy_is_required(
     earlier = await prior_claim(database, mission, candidate.id, "answer_status", "yes")
     intent = await intent_for(database, mission, CallPattern.VERIFICATION, entity_id=candidate.id)
     await approved(database, intent)
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}))
+    fake_provider.script(FakeScript(structured_result=answered("yes")))
     outcome = await runner.run(intent)
     assert outcome.conflicted_claim_ids == []
     assert earlier.id in outcome.corroborated_claim_ids
@@ -669,7 +686,7 @@ async def test_human_gate_stops_with_a_pending_approval_then_proceeds_once_appro
     again = await runner.run(intent)
     assert again.status == "stopped" and again.approval_id == outcome.approval_id
     await approval_service.decide(approval.id, "APPROVED", "tester")
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}))
+    fake_provider.script(FakeScript(structured_result=answered("yes")))
     proceeded = await runner.run(intent)
     assert proceeded.status == "completed" and proceeded.dialed
     assert fake_provider.executed_intent_ids == [intent.id]

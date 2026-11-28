@@ -60,7 +60,7 @@ from pydantic import Field
 
 from callswarm.approvals import ApprovalService
 from callswarm.calls.provider import CallProviderError
-from callswarm.calls.schema import validate_result_schema
+from callswarm.calls.schema import validate_result_schema, with_contact_again
 from callswarm.calls.service import CallExecutionResult, CallService
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
@@ -221,10 +221,10 @@ def with_context_block(goal: str, label: str, claims: list[EvidenceClaim], instr
 def with_status_enum(
     schema: dict[str, Any], field: str, values: list[str], description: str
 ) -> dict[str, Any]:
-    """Add a required string enum to a result schema and validate the result."""
-    updated: dict[str, Any] = json.loads(json.dumps(schema)) if schema else {}
-    updated.setdefault("type", "object")
-    updated.setdefault("additionalProperties", False)
+    """Add a required string enum to a result schema and validate the result.
+    The opt-out field is (re)attached by code so a schema built from nothing
+    still carries it."""
+    updated = with_contact_again(schema)
     properties = updated.setdefault("properties", {})
     properties[field] = {"type": "string", "enum": list(values), "description": description}
     required = list(updated.get("required", []))

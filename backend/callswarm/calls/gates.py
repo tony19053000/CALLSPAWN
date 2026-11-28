@@ -18,6 +18,12 @@ Evaluated in this order, and the first failure raises:
    is refused when live; the fake provider skips a region it cannot resolve.
 7. **Budget** — executed ``CallRun`` rows for the mission versus the
    effective cap ``min(mission budget, policy max, CALL_MAX_PER_MISSION)``.
+8. **Disclosure** — the plan's task text opens with the code-owned AI
+   disclosure (``CallPlan.discloses_ai``). Evaluated only when a plan is
+   supplied (``GatedCallProvider.execute`` always supplies one); the pre-check
+   in ``CallService.execute_call`` and the scheduler run before a plan exists.
+   ``build_task_text`` always prepends the disclosure, so this gate only trips
+   for a plan that bypassed it.
 
 Every refusal emits one concise ``CALL_EVENT`` naming the gate. Payloads carry
 counts and ids only; the emitter masks anything phone-shaped regardless.
@@ -30,7 +36,9 @@ from datetime import datetime, time
 from callswarm.calls.provider import (
     CallBudgetExceeded,
     CallNotAuthorized,
+    CallPlan,
     CallProviderError,
+    DisclosureMissing,
     LiveCallsDisabled,
     QuietHours,
     RecipientNotAllowed,
@@ -59,6 +67,7 @@ GATE_ALLOW_LIST = "allow_list"
 GATE_SUPPRESSION = "suppression"
 GATE_QUIET_HOURS = "quiet_hours"
 GATE_BUDGET = "budget"
+GATE_DISCLOSURE = "disclosure"
 
 
 def parse_clock(value: str) -> time:
@@ -101,6 +110,7 @@ class CallGate:
         now: datetime | None = None,
         *,
         simulated: bool,
+        plan: CallPlan | None = None,
     ) -> None:
         """Return normally only when every gate passes; otherwise emit and raise."""
         moment = now or utcnow()
@@ -112,6 +122,7 @@ class CallGate:
             await self._check_suppression(intent)
             self._check_quiet_hours(intent, settings, moment, simulated)
             await self._check_budget(mission, settings)
+            self._check_disclosure(intent, plan)
         except CallProviderError as exc:
             await self._refuse(intent, exc)
             raise
@@ -210,6 +221,19 @@ class CallGate:
         if executed >= cap:
             raise CallBudgetExceeded(
                 f"[{GATE_BUDGET}] {executed} call(s) executed against a cap of {cap}"
+            )
+
+    @staticmethod
+    def _check_disclosure(intent: CallIntent, plan: CallPlan | None) -> None:
+        """Final gate. A plan is refused unless its task opens with the
+        code-owned AI disclosure; a plan for another intent is refused too."""
+        if plan is None:
+            return
+        if plan.call_intent_id != intent.id or plan.mission_id != intent.mission_id:
+            raise DisclosureMissing(f"[{GATE_DISCLOSURE}] plan is for a different intent")
+        if not plan.discloses_ai:
+            raise DisclosureMissing(
+                f"[{GATE_DISCLOSURE}] plan task text does not open with the AI disclosure"
             )
 
     # --- refusal event --------------------------------------------------------------

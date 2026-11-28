@@ -35,6 +35,12 @@ yields no attribute claims (gaps stay ``UNKNOWN``); the summary and
 ``evidence[]`` are stored as low-confidence claims labelled as such. Per
 recipient results of a fan-out call become claims for that recipient's
 candidate.
+
+The required ``contact_again`` result field (``calls/schema.py``) is never a
+claim about the entity. A ``"no"`` writes one :class:`SuppressionEntry` for
+that recipient's phone hash (once; entries are mission-independent) and emits
+one number-free event; the suppression gate then refuses every later intent to
+that number, in any mission.
 """
 
 from __future__ import annotations
@@ -56,7 +62,11 @@ from callswarm.calls.provider import (
     CallProviderError,
     CallProviderNotAvailable,
 )
-from callswarm.calls.schema import validate_result_against_schema
+from callswarm.calls.schema import (
+    CONTACT_AGAIN_FIELD,
+    CONTACT_AGAIN_NO,
+    validate_result_against_schema,
+)
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
 from callswarm.evidence import EvidenceEngine
@@ -82,6 +92,7 @@ from callswarm.models import (
     Mission,
     MissionStatus,
     SourceType,
+    SuppressionEntry,
     WebhookEventType,
     hash_phone,
     utcnow,
@@ -94,12 +105,15 @@ from callswarm.persistence import (
     Database,
     EvidenceClaimRepository,
     MissionRepository,
+    SuppressionEntryRepository,
 )
 from callswarm.sanitize import mask_phones
 
 logger = logging.getLogger(__name__)
 
 UNKNOWN_VALUE = "unknown"
+SUPPRESSION_REASON_DECLINED = "recipient declined further contact on a call"
+SUPPRESSION_SCOPE_GLOBAL = "GLOBAL"
 SUMMARY_PREDICATE = "call_summary"
 EVIDENCE_PREDICATE = "call_evidence"
 LOW_CONFIDENCE_LABEL = "low-confidence"
@@ -161,6 +175,10 @@ def _structured_claims(
     for key, value in structured.items():
         if value is None or (isinstance(value, str) and value.strip().lower() == UNKNOWN_VALUE):
             continue
+        if key == CONTACT_AGAIN_FIELD:
+            # An opt-out is a fact about contacting the recipient, not about
+            # the entity; it becomes a suppression entry, never a claim.
+            continue
         claims.append(
             EvidenceClaim(
                 mission_id=run.mission_id,
@@ -200,6 +218,37 @@ def _recipient_by_ref(intent: CallIntent, ref: str) -> CallRecipient | None:
         ),
         None,
     )
+
+
+def _declined_contact(structured: dict[str, Any] | None) -> bool:
+    if not structured:
+        return False
+    value = structured.get(CONTACT_AGAIN_FIELD)
+    return isinstance(value, str) and value.strip().lower() == CONTACT_AGAIN_NO
+
+
+def opted_out_recipients(run: CallRun, intent: CallIntent) -> list[CallRecipient]:
+    """Recipients whose result says ``contact_again: "no"``. Pure.
+
+    A per-recipient result names its recipient; the task-level result is
+    attributed to the first recipient only when the intent has a single
+    recipient (for a fan-out the task-level result is not recipient-specific).
+    Each recipient appears at most once.
+    """
+    seen: set[str] = set()
+    declined: list[CallRecipient] = []
+
+    def add(recipient: CallRecipient | None) -> None:
+        if recipient is not None and recipient.phone_e164 not in seen:
+            seen.add(recipient.phone_e164)
+            declined.append(recipient)
+
+    if len(intent.recipients) == 1 and _declined_contact(run.structured_result):
+        add(intent.recipients[0])
+    for result in run.recipient_results:
+        if _declined_contact(result.structured_result):
+            add(_recipient_by_ref(intent, result.recipient_ref))
+    return declined
 
 
 def _with_recipient_hash(reference: str, recipient: CallRecipient | None) -> str:
@@ -647,6 +696,7 @@ class CallService:
         ingested = await self._evidence.ingest(claims, source=f"call_run:{stored.id}")
         claims = ingested.claims
         superseded = await self._supersede_same_recipient(stored, intent, claims)
+        await self._record_opt_outs(stored, intent)
         conflicted_ids = list(ingested.conflicted_ids)
         corroborated_ids = list(ingested.corroborated_ids)
         if superseded:
@@ -714,6 +764,35 @@ class CallService:
     async def _claims_for_mission(self, mission_id: str) -> list[EvidenceClaim]:
         async with self._database.session() as session:
             return await EvidenceClaimRepository(session).list_by_mission(mission_id)
+
+    async def _record_opt_outs(self, run: CallRun, intent: CallIntent) -> list[SuppressionEntry]:
+        """Write one suppression entry per recipient who declined further
+        contact, unless that phone hash is already suppressed. The entry and
+        the event carry ids only: no number, no hash."""
+        written: list[SuppressionEntry] = []
+        for recipient in opted_out_recipients(run, intent):
+            phone_hash = hash_phone(recipient.phone_e164)
+            async with self._database.session() as session:
+                repo = SuppressionEntryRepository(session)
+                if await repo.is_suppressed(phone_hash):
+                    continue
+                entry = await repo.add(
+                    SuppressionEntry(
+                        phone_hash=phone_hash,
+                        reason=SUPPRESSION_REASON_DECLINED,
+                        source=f"call_run:{run.id}",
+                        scope=SUPPRESSION_SCOPE_GLOBAL,
+                    )
+                )
+            written.append(entry)
+            await self._emit(
+                run.mission_id,
+                "A recipient asked not to be contacted again; added to the do-not-contact list.",
+                suppression_entry_id=entry.id,
+                call_run_id=run.id,
+                call_intent_id=intent.id,
+            )
+        return written
 
     async def _supersede_same_recipient(
         self, run: CallRun, intent: CallIntent, claims: Sequence[EvidenceClaim]

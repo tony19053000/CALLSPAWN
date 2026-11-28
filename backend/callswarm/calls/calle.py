@@ -39,7 +39,8 @@ Contract facts encoded here
   rather than dial.
 * The phone number is never in the prose ``task``; it travels only in the
   structured ``recipients[]`` so the authorization gate has a structured
-  target. ``task`` is built by code from the intent's goal, purpose and the
+  target. ``task`` is built by code (``calls/disclosure.py``, shared with the
+  fake provider) from the AI disclosure, the intent's goal, purpose and the
   fields the result schema asks for.
 * ``structured_result: null`` is an explicit unresolved outcome: gaps stay
   ``UNKNOWN``; nothing here treats it as an error.
@@ -64,6 +65,7 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from callswarm.calls.disclosure import build_task_text
 from callswarm.calls.provider import (
     NON_TERMINAL_STATUSES,
     AuthorizedPlan,
@@ -91,12 +93,11 @@ from callswarm.models import (
     RecipientStatus,
 )
 from callswarm.persistence import CallIntentRepository, CallRunRepository, Database
-from callswarm.sanitize import contains_phone, mask_phone, mask_phones, replace_phones
+from callswarm.sanitize import contains_phone, mask_phone, mask_phones
 
 logger = logging.getLogger(__name__)
 
 CREATE_PATH = "/v1/calls"
-RECIPIENT_PLACEHOLDER = "the listed recipient"
 MISSION_ID_KEY = "mission_id"
 CALL_INTENT_ID_KEY = "call_intent_id"
 MAX_EVENT_PAGES = 1_000
@@ -241,51 +242,6 @@ class _AttemptedCreate:
 
 
 # --- request construction (pure) ------------------------------------------------------
-
-
-def _fields_to_collect(schema: dict[str, Any] | None) -> list[str]:
-    if not schema:
-        return []
-    properties = schema.get("properties")
-    if not isinstance(properties, dict):
-        return []
-    lines: list[str] = []
-    for name, spec in properties.items():
-        if not isinstance(spec, dict):
-            continue
-        description = str(spec.get("description", "")).strip()
-        enum = spec.get("enum")
-        choice = (
-            f" (one of: {', '.join(str(v) for v in enum)})"
-            if isinstance(enum, list) and enum
-            else ""
-        )
-        lines.append(f"- {name}{choice}: {description}" if description else f"- {name}{choice}")
-    return lines
-
-
-def build_task_text(intent: CallIntent) -> str:
-    """Compose the natural-language ``task`` from the intent, by code.
-
-    The recipient's number never appears: CALL-E receives it in
-    ``recipients[]``. Any number the model wrote into the goal, purpose or a
-    field description is replaced with a neutral placeholder.
-    """
-    parts: list[str] = [intent.call_goal.strip()]
-    if intent.purpose.strip():
-        parts.append(f"Purpose of this call: {intent.purpose.strip()}")
-    task_fields = _fields_to_collect(intent.result_schema or None)
-    if task_fields:
-        parts.append("Information to collect:\n" + "\n".join(task_fields))
-    recipient_fields = _fields_to_collect(intent.recipient_result_schema)
-    if recipient_fields:
-        parts.append("For each recipient, also establish:\n" + "\n".join(recipient_fields))
-    parts.append(
-        "If a point cannot be established on the call, say so plainly rather than guessing."
-    )
-    text = replace_phones("\n\n".join(parts), RECIPIENT_PLACEHOLDER)
-    assert not contains_phone(text)
-    return text
 
 
 def build_create_request(plan: CallPlan, webhook_url: str | None) -> dict[str, Any]:

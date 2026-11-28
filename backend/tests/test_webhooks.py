@@ -53,7 +53,7 @@ from callswarm.persistence import (
 from callswarm.persistence.orm import WebhookReceiptRow
 from tests.conftest import TEST_PHONE, make_intent, persist_intent
 from tests.test_calls_calle import MockCalle, calle_settings
-from tests.test_calls_provider import GOOD_SCHEMA, approved
+from tests.test_calls_provider import GOOD_SCHEMA, NOT_ASKED, approved
 
 SECRET = "webhook-secret-for-tests-only"
 FORGED_ANSWER = "forged-answer-never-stored"
@@ -121,7 +121,7 @@ class WebhookEnv:
         task = self.mock.tasks[call_id]
         task.update(
             status="completed",
-            structured_result={"answer_status": "yes"},
+            structured_result={"answer_status": "yes", **NOT_ASKED},
             summary="Authoritative summary.",
             task_completed=True,
             completion_confidence={"score": 0.9, "label": "high"},
@@ -359,7 +359,7 @@ async def test_forged_structured_result_never_becomes_evidence(env: WebhookEnv) 
         call_id,
         mission.id,
         intent.id,
-        structured_result={"answer_status": FORGED_ANSWER, "injected_field": "x"},
+        structured_result={"answer_status": FORGED_ANSWER, "injected_field": "x", **NOT_ASKED},
         summary=FORGED_SUMMARY,
         evidence=["forged evidence line"],
         task_completed=True,
@@ -380,7 +380,7 @@ async def test_forged_structured_result_never_becomes_evidence(env: WebhookEnv) 
 
     stored = await env.run(call_id)
     assert stored.status is CallStatus.COMPLETED
-    assert stored.structured_result == {"answer_status": "yes"}
+    assert stored.structured_result == {"answer_status": "yes", **NOT_ASKED}
     assert stored.summary == "Authoritative summary."
     # The re-read happened via GET /v1/calls/{id}.
     gets = [r for r in env.mock.requests if r.method == "GET"]
@@ -519,7 +519,7 @@ async def test_logs_carry_no_payload_and_no_phone_number(
         call_id,
         mission.id,
         intent.id,
-        structured_result={"answer_status": FORGED_ANSWER},
+        structured_result={"answer_status": FORGED_ANSWER, **NOT_ASKED},
         summary=FORGED_SUMMARY,
         recipients=[{"phones": [TEST_PHONE]}],
     )

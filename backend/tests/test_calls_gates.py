@@ -71,7 +71,7 @@ from tests.conftest import (
     persist_intent,
     set_mission_status,
 )
-from tests.test_calls_provider import GOOD_SCHEMA, approved
+from tests.test_calls_provider import GOOD_SCHEMA, NOT_ASKED, approved
 
 DAYTIME_SG = datetime(2026, 9, 11, 3, 0, tzinfo=UTC)  # 11:00 in Asia/Singapore
 NIGHT_SG = datetime(2026, 9, 11, 14, 30, tzinfo=UTC)  # 22:30 in Asia/Singapore
@@ -657,7 +657,7 @@ async def test_execute_call_end_to_end_with_fake_provider(
     await approval_service.decide(approval.id, "APPROVED", "tester")
     fake_provider.script(
         FakeScript(
-            structured_result={"answer_status": "yes", "quoted_amount": 42},
+            structured_result={"answer_status": "yes", "quoted_amount": 42, **NOT_ASKED},
             summary=f"Staff at {TEST_PHONE} confirmed.",
             evidence=["'Yes, that works,' they said."],
             confidence=0.8,
@@ -863,7 +863,9 @@ async def test_execute_call_twice_is_an_idempotent_no_op(
     intent = await persist_intent(database, make_intent(call_mission.id, result_schema=GOOD_SCHEMA))
     approval = await approval_service.request(intent)
     await approval_service.decide(approval.id, "APPROVED", "tester")
-    fake_provider.script(FakeScript(structured_result={"answer_status": "yes"}, summary="ok"))
+    fake_provider.script(
+        FakeScript(structured_result={"answer_status": "yes", **NOT_ASKED}, summary="ok")
+    )
     first = await call_service.execute_call(intent.id)
     second = await call_service.execute_call(intent.id)
     assert second.run.id == first.run.id

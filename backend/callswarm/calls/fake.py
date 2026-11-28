@@ -17,6 +17,8 @@
 * ``execute`` is inherited from :class:`GatedCallProvider` and runs the gate
   first; ``reconcile`` replays by idempotency key; ``cancel_local`` refuses an
   intent that already ran.
+* The plan's ``task`` is built by the same :func:`build_task_text` the CALL-E
+  provider uses, so the rehearsed text (AI disclosure first) is the live text.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from callswarm.calls.disclosure import build_task_text
 from callswarm.calls.provider import (
     CALL_INTENT_JOB_KEY,
     AuthorizedPlan,
@@ -69,6 +72,13 @@ class FakeScript(DomainModel):
 
     outcome: FakeOutcome = "completed"
     structured_result: dict[str, Any] | None = None
+    recipient_structured_results: list[dict[str, Any] | None] | None = Field(
+        default=None,
+        description=(
+            "Per-recipient results by recipient index (fan-out). When None, recipient 0 "
+            "echoes the task-level result as before."
+        ),
+    )
     summary: str = ""
     evidence: list[str] = Field(default_factory=list)
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
@@ -119,7 +129,7 @@ class FakeCallProvider(GatedCallProvider):
         return CallPlan(
             mission_id=intent.mission_id,
             call_intent_id=intent.id,
-            task=intent.call_goal,
+            task=build_task_text(intent),
             recipients=list(intent.recipients),
             result_schema=schema,
             recipient_result_schema=recipient_schema,
@@ -202,21 +212,52 @@ class FakeCallProvider(GatedCallProvider):
             confidence=CompletionConfidence(score=script.confidence, label="simulated"),
             task_completed=structured is not None,
             recipient_results=self._recipient_results(
-                intent, RecipientStatus.COMPLETED, structured
+                intent,
+                RecipientStatus.COMPLETED,
+                structured,
+                per_recipient=self._scripted_recipient_results(script, plan),
             ),
             is_simulated=True,
         )
 
     @staticmethod
+    def _scripted_recipient_results(
+        script: FakeScript, plan: CallPlan
+    ) -> list[dict[str, Any] | None] | None:
+        """Scripted per-recipient results, each dropped unless it validates
+        against the plan's recipient schema (the real provider only returns
+        schema-valid results)."""
+        if script.recipient_structured_results is None:
+            return None
+        schema = plan.recipient_result_schema
+        return [
+            None
+            if item is None
+            or schema is None
+            or validate_result_against_schema(item, schema)
+            else item
+            for item in script.recipient_structured_results
+        ]
+
+    @staticmethod
     def _recipient_results(
-        intent: CallIntent, status: RecipientStatus, structured: dict[str, Any] | None
+        intent: CallIntent,
+        status: RecipientStatus,
+        structured: dict[str, Any] | None,
+        *,
+        per_recipient: list[dict[str, Any] | None] | None = None,
     ) -> list[RecipientResult]:
+        def result_for(index: int) -> dict[str, Any] | None:
+            if per_recipient is not None:
+                return per_recipient[index] if index < len(per_recipient) else None
+            return structured if index == 0 else None
+
         return [
             RecipientResult(
                 recipient_ref=recipient.entity_id or f"recipient-{index}",
                 phone_masked=mask_phone(recipient.phone_e164),
                 status=status,
-                structured_result=structured if index == 0 else None,
+                structured_result=result_for(index),
                 summary="",
             )
             for index, recipient in enumerate(intent.recipients)

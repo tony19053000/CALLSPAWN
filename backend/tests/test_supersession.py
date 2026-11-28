@@ -11,6 +11,7 @@ import pytest
 from callswarm.approvals import ApprovalService
 from callswarm.calls.fake import FakeCallProvider, FakeScript
 from callswarm.calls.patterns import COUNTER_OFFER_FIELD, PatternRunner
+from callswarm.calls.schema import with_contact_again
 from callswarm.calls.service import CallService, recipient_hash_of, run_id_of
 from callswarm.config.settings import Settings
 from callswarm.events import ActivityEventEmitter
@@ -36,7 +37,7 @@ from callswarm.persistence import (
 )
 from tests.conftest import TEST_PHONE, TEST_PHONE_2, daytime_region, make_intent
 from tests.test_calls_patterns import candidate_for, intent_for, mission_with
-from tests.test_calls_provider import approved
+from tests.test_calls_provider import NOT_ASKED, approved
 
 PRICE = "quoted_price"
 
@@ -57,15 +58,17 @@ async def engine(database: Database, emitter: ActivityEventEmitter) -> EvidenceE
     return EvidenceEngine(database, emitter)
 
 
-QUOTE_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["answer_status", PRICE],
-    "properties": {
-        "answer_status": {"type": "string", "enum": ["yes", "no", "unknown"]},
-        PRICE: {"type": "number"},
-    },
-}
+QUOTE_SCHEMA: dict[str, Any] = with_contact_again(
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["answer_status", PRICE],
+        "properties": {
+            "answer_status": {"type": "string", "enum": ["yes", "no", "unknown"]},
+            PRICE: {"type": "number"},
+        },
+    }
+)
 
 
 async def quote_intent(
@@ -106,12 +109,13 @@ async def two_calls(
     candidate = await candidate_for(database, mission)
     first = await quote_intent(database, mission, CallPattern.ONE_SHOT, candidate)
     fake_provider.script(
-        FakeScript(structured_result={"answer_status": "yes", PRICE: 115000}), intent_id=first.id
+        FakeScript(structured_result={"answer_status": "yes", PRICE: 115000, **NOT_ASKED}),
+        intent_id=first.id,
     )
     outcome = await runner.run(first, advance_mission=False)
     assert outcome.status == "completed" and outcome.dialed
     second = await quote_intent(database, mission, second_pattern, candidate, phones=second_phones)
-    result: dict[str, Any] = {"answer_status": "yes", PRICE: second_price}
+    result: dict[str, Any] = {"answer_status": "yes", PRICE: second_price, **NOT_ASKED}
     if second_pattern is CallPattern.NEGOTIATION_ROUND:
         result[COUNTER_OFFER_FIELD] = "improved"
     fake_provider.script(FakeScript(structured_result=result), intent_id=second.id)
